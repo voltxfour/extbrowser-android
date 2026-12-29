@@ -10,7 +10,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -25,7 +25,6 @@ jobs:
       - name: Configure Android SDK (Platform 34 and Build-Tools)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "Using SDK_ROOT=$SDK_ROOT"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
@@ -33,14 +32,8 @@ jobs:
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT" -maxdepth 4 \( -type f -o -type l \) -name sdkmanager 2>/dev/null | head -n 1 || true)"
           fi
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found in $SDK_ROOT"
-            exit 1
-          fi
-
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "Found sdkmanager at $SDKMANAGER"
 
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
@@ -48,55 +41,23 @@ jobs:
 
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Resolve latest GeckoView 128 ESR version
-        id: geckoview
-        run: |
-          python3 - <<'EOF'
-          import os
-          import re
-          import urllib.request
-          import xml.etree.ElementTree as ET
-
-          url = "https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/maven-metadata.xml"
-          with urllib.request.urlopen(url, timeout=60) as resp:
-              data = resp.read()
-
-          root = ET.fromstring(data)
-          versions = [
-              v.text.strip()
-              for v in root.findall("./versioning/versions/version")
-              if v.text
-          ]
-          esr_128 = [v for v in versions if re.match(r"^128\.0\.\d+$", v)]
-          if not esr_128:
-              esr_128 = [v for v in versions if v.startswith("128.") and "-" not in v]
-          if not esr_128:
-              raise SystemExit("Versi GeckoView 128 ESR tidak ditemukan di Mozilla Maven.")
-
-          esr_128.sort(key=lambda v: int(v.split(".")[-1]))
-          chosen = esr_128[-1]
-          print(f"Resolved GeckoView version: {chosen}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"version={chosen}\n")
-          EOF
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
-      - name: Build Debug APKs
+      - name: Build Debug APK
         run: |
-          gradle assembleDebug -PgeckoViewVersion="${{ steps.geckoview.outputs.version }}" --no-daemon --stacktrace
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: List generated APKs
         run: |
           ls -lh app/build/outputs/apk/debug/
 
-      - name: Upload APK Artifacts
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ExtBrowser-APKs
+          name: ExtBrowser-Lite-APK
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
