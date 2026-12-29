@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ExtBrowser</string>
+    <string name="url_hint">Cari atau ketik alamat situs</string>
+    <string name="confirm_install_title">Konfirmasi Pemasangan</string>
+    <string name="install">Pasang</string>
+    <string name="cancel">Batal</string>
+    <string name="close">Tutup</string>
+    <string name="cd_back">Kembali</string>
+    <string name="cd_forward">Maju</string>
+    <string name="cd_reload">Muat ulang</string>
+    <string name="cd_home">Beranda</string>
+    <string name="cd_extensions">Ekstensi</string>
+    <string name="cd_tabs">Tab</string>
+    <string name="cd_menu">Menu</string>
+</resources>
