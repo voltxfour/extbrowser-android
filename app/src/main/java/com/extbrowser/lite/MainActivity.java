@@ -45,10 +45,12 @@ import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
@@ -70,9 +72,17 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -83,10 +93,32 @@ public class MainActivity extends Activity {
     private static final String KEY_DOWNLOADS = "downloads";
     private static final String KEY_BOOKMARKS = "bookmarks";
     private static final String KEY_DESKTOP = "desktop_mode";
+    private static final String KEY_STRIP_WV = "strip_wv_ua";
     private static final String KEY_LAST_JS = "last_js";
+    private static final String KEY_SEEN_HOSTS = "seen_cookie_hosts";
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static final int MAX_SEEN_URLS = 400;
+    private static final int MAX_SEEN_HOSTS = 120;
+
+    private static final Set<String> MULTI_PART_TLDS = new HashSet<>(Arrays.asList(
+            "co.id", "ac.id", "or.id", "web.id", "go.id", "sch.id", "my.id", "biz.id", "net.id",
+            "co.uk", "org.uk", "ac.uk", "gov.uk",
+            "com.au", "net.au", "org.au",
+            "co.jp", "ne.jp", "or.jp",
+            "com.br", "com.sg", "co.nz", "co.in", "com.my", "com.ph",
+            "co.kr", "co.th", "com.tw", "com.hk", "com.mx", "co.za", "com.tr"
+    ));
+
+    private static final String[] SESSION_KEYWORDS = new String[]{
+            "sess", "sid", "session", "token", "auth", "jwt", "login", "logged",
+            "user", "account", "uid", "remember", "credential", "oauth", "access",
+            "refresh", "id_token", "csrf", "xsrf", "laravel", "ci_session",
+            "wordpress_", "wp-settings", "connect.sid", "phpsessid", "jsessionid",
+            "aspsessionid", "asp.net", "rack.session", "django"
+    };
 
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_STORAGE_PERM = 1002;
@@ -95,13 +127,14 @@ public class MainActivity extends Activity {
     private static final int MENU_COOKIES = 1;
     private static final int MENU_DOWNLOADS = 2;
     private static final int MENU_DESKTOP = 3;
-    private static final int MENU_BOOKMARK_ADD = 4;
-    private static final int MENU_BOOKMARKS = 5;
-    private static final int MENU_RUN_JS = 6;
-    private static final int MENU_COPY_URL = 7;
-    private static final int MENU_SHARE = 8;
-    private static final int MENU_CLEAR_CACHE = 9;
-    private static final int MENU_CLEAR_COOKIES = 10;
+    private static final int MENU_STRIP_WV = 4;
+    private static final int MENU_BOOKMARK_ADD = 5;
+    private static final int MENU_BOOKMARKS = 6;
+    private static final int MENU_RUN_JS = 7;
+    private static final int MENU_COPY_URL = 8;
+    private static final int MENU_SHARE = 9;
+    private static final int MENU_CLEAR_CACHE = 10;
+    private static final int MENU_CLEAR_COOKIES = 11;
 
     private EditText urlBar;
     private ImageButton btnReload;
@@ -113,9 +146,13 @@ public class MainActivity extends Activity {
     private TextView tabCountText;
 
     private final List<TabItem> tabs = new ArrayList<>();
+    private final Set<String> seenCookieUrls = Collections.synchronizedSet(new LinkedHashSet<String>());
+    private final Set<String> seenHosts = Collections.synchronizedSet(new LinkedHashSet<String>());
+
     private TabItem currentTab;
     private String mobileUserAgent = "";
     private boolean desktopMode = false;
+    private boolean stripWv = false;
 
     private ValueCallback<Uri[]> fileUploadCallback;
     private View customView;
@@ -140,6 +177,31 @@ public class MainActivity extends Activity {
         String userAgent;
         String referer;
         byte[] rawBytes;
+    }
+
+    private static class CookieRecord {
+        String name;
+        String value;
+        String domain;
+        String sourceUrl;
+    }
+
+    private static class CookieBundle {
+        String url;
+        String host;
+        String rootDomain;
+        String userAgent;
+        String cfClearance = "";
+        String cfBm = "";
+        int totalCount;
+        int scannedUrlsCount;
+        boolean scanAllDomains;
+        String headerFormat = "";
+        String jsonCookiesFormat = "[]";
+        String bundleJsonFormat = "{}";
+        String summaryTextFormat = "";
+        List<String> sessionCookieNames = new ArrayList<>();
+        List<String> otherCookieDomains = new ArrayList<>();
     }
 
     private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
@@ -184,6 +246,8 @@ public class MainActivity extends Activity {
 
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         desktopMode = prefs.getBoolean(KEY_DESKTOP, false);
+        stripWv = prefs.getBoolean(KEY_STRIP_WV, false);
+        loadSeenHosts();
 
         urlBar = findViewById(R.id.urlBar);
         btnReload = findViewById(R.id.btnReload);
@@ -306,6 +370,26 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(flags);
     }
 
+    private String computeEffectiveUserAgent() {
+        if (desktopMode) {
+            return DESKTOP_UA;
+        }
+        if (stripWv && !mobileUserAgent.isEmpty()) {
+            return mobileUserAgent
+                    .replace("; wv)", ")")
+                    .replace("; wv;", ";")
+                    .replace("Version/4.0 ", "");
+        }
+        return mobileUserAgent;
+    }
+
+    private void applyUserAgentToAllTabs() {
+        String ua = computeEffectiveUserAgent();
+        for (TabItem t : tabs) {
+            t.webView.getSettings().setUserAgentString(ua);
+        }
+    }
+
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     private TabItem createTab(String initialUrl, boolean switchTo) {
         TabItem tab = new TabItem();
@@ -333,7 +417,7 @@ public class MainActivity extends Activity {
         if (mobileUserAgent.isEmpty()) {
             mobileUserAgent = s.getUserAgentString();
         }
-        s.setUserAgentString(desktopMode ? DESKTOP_UA : mobileUserAgent);
+        s.setUserAgentString(computeEffectiveUserAgent());
 
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
         wv.addJavascriptInterface(new BlobDownloaderBridge(), "AndroidDownloader");
@@ -345,9 +429,11 @@ public class MainActivity extends Activity {
                 String url = uri.toString();
                 String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.US);
 
-                if (scheme.equals("http") || scheme.equals("https")
-                        || scheme.equals("about") || scheme.equals("data")
-                        || scheme.equals("blob")) {
+                if (scheme.equals("http") || scheme.equals("https")) {
+                    recordCookieUrl(url, true);
+                    return false;
+                }
+                if (scheme.equals("about") || scheme.equals("data") || scheme.equals("blob")) {
                     return false;
                 }
                 if (scheme.equals("intent")) {
@@ -374,10 +460,19 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    recordCookieUrl(request.getUrl().toString(), false);
+                }
+                return null;
+            }
+
+            @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 tab.url = url;
                 tab.isLoading = true;
                 tab.progress = 10;
+                recordCookieUrl(url, true);
                 if (tab == currentTab) {
                     updateToolbarState();
                     if (!urlBar.hasFocus()) {
@@ -391,6 +486,7 @@ public class MainActivity extends Activity {
                 tab.url = url;
                 tab.isLoading = false;
                 tab.progress = 100;
+                recordCookieUrl(url, true);
                 String t = view.getTitle();
                 if (HOME_URL.equals(url)) {
                     tab.title = "Beranda";
@@ -679,12 +775,12 @@ public class MainActivity extends Activity {
                 + ".note{margin-top:28px;font-size:11px;color:#80868b}"
                 + "</style></head><body>"
                 + "<h1>ExtBrowser Lite</h1>"
-                + "<p>WebView ringan &bull; Download &bull; Get Cookies</p>"
+                + "<p>WebView ringan &bull; Download &bull; UA + CF + Cookies</p>"
                 + "<form action='https://www.google.com/search' method='GET'>"
                 + "<input name='q' placeholder='Cari di Google...' autocomplete='off'>"
                 + "<button type='submit'>Cari</button></form>"
                 + "<div class='chips'>" + bmHtml + "</div>"
-                + "<div class='note'>Ketuk ikon kue di bawah untuk menyalin cookie situs aktif.</div>"
+                + "<div class='note'>Ketuk ikon kue di bawah untuk menyalin UA, cf_clearance, dan cookie sesi.</div>"
                 + "</body></html>";
 
         tab.webView.loadDataWithBaseURL(HOME_URL, html, "text/html", "UTF-8", null);
@@ -697,18 +793,21 @@ public class MainActivity extends Activity {
     private void showMainMenu(View anchor) {
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu m = menu.getMenu();
-        m.add(0, MENU_COOKIES, 0, "Get Cookies");
+        m.add(0, MENU_COOKIES, 0, "Get UA + CF + Cookies");
         m.add(0, MENU_DOWNLOADS, 1, "Daftar Download");
         MenuItem desktopItem = m.add(0, MENU_DESKTOP, 2, "Mode Desktop");
         desktopItem.setCheckable(true);
         desktopItem.setChecked(desktopMode);
-        m.add(0, MENU_BOOKMARK_ADD, 3, "Bookmark halaman ini");
-        m.add(0, MENU_BOOKMARKS, 4, "Daftar Bookmark");
-        m.add(0, MENU_RUN_JS, 5, "Jalankan JS (UserScript)");
-        m.add(0, MENU_COPY_URL, 6, "Salin URL");
-        m.add(0, MENU_SHARE, 7, "Bagikan URL");
-        m.add(0, MENU_CLEAR_CACHE, 8, "Bersihkan Cache & History");
-        m.add(0, MENU_CLEAR_COOKIES, 9, "Hapus Semua Cookie");
+        MenuItem stripWvItem = m.add(0, MENU_STRIP_WV, 3, "Hapus \"; wv\" dari UA");
+        stripWvItem.setCheckable(true);
+        stripWvItem.setChecked(stripWv);
+        m.add(0, MENU_BOOKMARK_ADD, 4, "Bookmark halaman ini");
+        m.add(0, MENU_BOOKMARKS, 5, "Daftar Bookmark");
+        m.add(0, MENU_RUN_JS, 6, "Jalankan JS (UserScript)");
+        m.add(0, MENU_COPY_URL, 7, "Salin URL");
+        m.add(0, MENU_SHARE, 8, "Bagikan URL");
+        m.add(0, MENU_CLEAR_CACHE, 9, "Bersihkan Cache & History");
+        m.add(0, MENU_CLEAR_COOKIES, 10, "Hapus Semua Cookie");
 
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
@@ -720,6 +819,9 @@ public class MainActivity extends Activity {
                     return true;
                 case MENU_DESKTOP:
                     toggleDesktopMode();
+                    return true;
+                case MENU_STRIP_WV:
+                    toggleStripWv();
                     return true;
                 case MENU_BOOKMARK_ADD:
                     addCurrentBookmark();
@@ -752,13 +854,23 @@ public class MainActivity extends Activity {
     private void toggleDesktopMode() {
         desktopMode = !desktopMode;
         prefs.edit().putBoolean(KEY_DESKTOP, desktopMode).apply();
-        for (TabItem t : tabs) {
-            t.webView.getSettings().setUserAgentString(desktopMode ? DESKTOP_UA : mobileUserAgent);
-        }
+        applyUserAgentToAllTabs();
         if (currentTab != null && !HOME_URL.equals(currentTab.url)) {
             currentTab.webView.reload();
         }
         toast(desktopMode ? "Mode Desktop aktif" : "Mode Mobile aktif");
+    }
+
+    private void toggleStripWv() {
+        stripWv = !stripWv;
+        prefs.edit().putBoolean(KEY_STRIP_WV, stripWv).apply();
+        applyUserAgentToAllTabs();
+        if (currentTab != null && !HOME_URL.equals(currentTab.url)) {
+            currentTab.webView.reload();
+        }
+        toast(stripWv
+                ? "UA tanpa \"; wv\" aktif — selesaikan ulang challenge CF jika perlu"
+                : "UA WebView bawaan aktif");
     }
 
     private void addCurrentBookmark() {
@@ -883,128 +995,548 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
+    // ==================== RECORD & EXTRACT UA + CF + SESSION COOKIES ====================
+
+    private void recordCookieUrl(String rawUrl, boolean force) {
+        if (rawUrl == null || rawUrl.isEmpty()) return;
+        try {
+            Uri uri = Uri.parse(rawUrl);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.US);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) return;
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.US);
+            if (host.isEmpty() || "extbrowser.local".equals(host)) return;
+
+            addBounded(seenHosts, host, MAX_SEEN_HOSTS, force);
+            addBounded(seenCookieUrls, "https://" + host + "/", MAX_SEEN_URLS, force);
+            if ("http".equals(scheme)) {
+                addBounded(seenCookieUrls, "http://" + host + "/", MAX_SEEN_URLS, force);
+            }
+
+            String path = uri.getEncodedPath();
+            if (path != null && path.length() > 1 && !isStaticAssetPath(path)) {
+                String cleanPath = path.endsWith("/") ? path : path.substring(0, path.lastIndexOf('/') + 1);
+                if (!cleanPath.isEmpty() && !"/".equals(cleanPath)) {
+                    addBounded(seenCookieUrls, scheme + "://" + host + cleanPath, MAX_SEEN_URLS, force);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void addBounded(Set<String> set, String value, int maxSize, boolean force) {
+        if (value == null || value.isEmpty()) return;
+        synchronized (set) {
+            if (set.contains(value)) return;
+            if (set.size() >= maxSize) {
+                if (!force) return;
+                Iterator<String> it = set.iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+            set.add(value);
+        }
+    }
+
+    private boolean isStaticAssetPath(String path) {
+        String lower = path.toLowerCase(Locale.US);
+        if (lower.contains("/cdn-cgi/")) return false;
+        String[] exts = new String[]{
+                ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+                ".css", ".js", ".woff", ".woff2", ".ttf", ".otf",
+                ".mp4", ".webm", ".mp3", ".m4a", ".avif"
+        };
+        for (String ext : exts) {
+            if (lower.endsWith(ext)) return true;
+        }
+        return false;
+    }
+
+    private void loadSeenHosts() {
+        JSONArray arr = loadJsonArray(KEY_SEEN_HOSTS);
+        for (int i = 0; i < arr.length(); i++) {
+            String host = arr.optString(i, "").trim().toLowerCase(Locale.US);
+            if (!host.isEmpty() && !"extbrowser.local".equals(host)) {
+                addBounded(seenHosts, host, MAX_SEEN_HOSTS, true);
+                addBounded(seenCookieUrls, "https://" + host + "/", MAX_SEEN_URLS, true);
+            }
+        }
+    }
+
+    private void saveSeenHosts() {
+        JSONArray arr = new JSONArray();
+        synchronized (seenHosts) {
+            for (String h : seenHosts) {
+                arr.put(h);
+            }
+        }
+        prefs.edit().putString(KEY_SEEN_HOSTS, arr.toString()).apply();
+    }
+
+    private String extractRootDomain(String host) {
+        if (host == null || host.isEmpty()) return "";
+        String lower = host.toLowerCase(Locale.US);
+        if ("localhost".equals(lower) || lower.contains(":") || lower.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
+            return lower;
+        }
+        String[] parts = lower.split("\\.");
+        if (parts.length <= 2) return lower;
+        String lastTwo = parts[parts.length - 2] + "." + parts[parts.length - 1];
+        if (parts.length >= 3 && MULTI_PART_TLDS.contains(lastTwo)) {
+            return parts[parts.length - 3] + "." + lastTwo;
+        }
+        return lastTwo;
+    }
+
+    private boolean isSessionCookieName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.equals("cf_clearance") || lower.equals("__cf_bm")
+                || lower.equals("_cfuvid") || lower.startsWith("cf_chl")) {
+            return false;
+        }
+        for (String kw : SESSION_KEYWORDS) {
+            if (lower.contains(kw)) return true;
+        }
+        return false;
+    }
+
     private void showCookiesDialog() {
         if (currentTab == null || HOME_URL.equals(currentTab.url) || currentTab.url.startsWith("about:")) {
             toast("Buka sebuah situs web terlebih dahulu");
             return;
         }
-        String url = currentTab.url;
-        String host = getHostOrDefault(url);
+        final String pageUrl = currentTab.url;
+        final String activeUa = currentTab.webView.getSettings().getUserAgentString();
         CookieManager.getInstance().flush();
-        String rawCookie;
+        recordCookieUrl(pageUrl, true);
+
+        currentTab.webView.evaluateJavascript("document.cookie", jsResult -> {
+            if (isFinishing() || isDestroyed()) return;
+            String jsCookieRaw = decodeJsString(jsResult);
+            CookieBundle initialBundle = buildCookieBundle(pageUrl, jsCookieRaw, activeUa, false);
+            displayCookiesBundleDialog(pageUrl, jsCookieRaw, activeUa, initialBundle);
+        });
+    }
+
+    private String decodeJsString(String raw) {
+        if (raw == null || raw.isEmpty() || "null".equals(raw)) return "";
         try {
-            rawCookie = CookieManager.getInstance().getCookie(url);
+            return new JSONArray("[" + raw + "]").optString(0, "");
         } catch (Exception e) {
-            rawCookie = null;
+            return "";
         }
-        if (rawCookie == null || rawCookie.trim().isEmpty()) {
-            toast("Tidak ada cookie untuk " + host);
-            return;
+    }
+
+    private CookieBundle buildCookieBundle(String pageUrl, String jsCookieRaw,
+                                           String userAgent, boolean scanAllDomains) {
+        CookieManager cm = CookieManager.getInstance();
+        cm.flush();
+
+        String baseHost = safeHost(pageUrl);
+        String rootDomain = extractRootDomain(baseHost);
+
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        candidates.add(pageUrl);
+        if (pageUrl.startsWith("http://")) {
+            candidates.add("https://" + pageUrl.substring("http://".length()));
         }
 
-        final String headerFormat = rawCookie.trim();
-        final String jsonFormat = convertCookiesToJson(headerFormat, host);
-        int count = headerFormat.split(";").length;
+        // Tambah parent path URL aktif (menangkap cookie Path=/api, /auth, dsb.)
+        try {
+            Uri u = Uri.parse(pageUrl);
+            String path = u.getEncodedPath();
+            if (path != null && path.length() > 1 && !baseHost.isEmpty()) {
+                String[] segs = path.split("/");
+                StringBuilder built = new StringBuilder();
+                for (String seg : segs) {
+                    if (seg.isEmpty()) continue;
+                    built.append('/').append(seg);
+                    candidates.add("https://" + baseHost + built + "/");
+                }
+            }
+        } catch (Exception ignored) {
+        }
 
+        if (!baseHost.isEmpty()) {
+            candidates.add("https://" + baseHost + "/");
+            candidates.add("http://" + baseHost + "/");
+        }
+        if (!rootDomain.isEmpty()) {
+            candidates.add("https://" + rootDomain + "/");
+            candidates.add("https://www." + rootDomain + "/");
+            candidates.add("http://" + rootDomain + "/");
+            candidates.add("http://www." + rootDomain + "/");
+        }
+
+        List<String> snapshotUrls;
+        synchronized (seenCookieUrls) {
+            snapshotUrls = new ArrayList<>(seenCookieUrls);
+        }
+
+        LinkedHashSet<String> otherHostsWithCookies = new LinkedHashSet<>();
+        for (String recorded : snapshotUrls) {
+            String recHost = safeHost(recorded);
+            if (recHost.isEmpty()) continue;
+            boolean sameSite = !rootDomain.isEmpty()
+                    && (recHost.equals(rootDomain) || recHost.endsWith("." + rootDomain));
+            if (sameSite || scanAllDomains) {
+                candidates.add(recorded);
+            } else if (!otherHostsWithCookies.contains(recHost)) {
+                String peek = safeGetCookie(cm, "https://" + recHost + "/");
+                if (peek != null && !peek.trim().isEmpty()) {
+                    otherHostsWithCookies.add(recHost);
+                }
+            }
+        }
+
+        LinkedHashMap<String, String> headerMap = new LinkedHashMap<>();
+        LinkedHashMap<String, CookieRecord> detailMap = new LinkedHashMap<>();
+
+        for (String cand : candidates) {
+            String raw = safeGetCookie(cm, cand);
+            if (raw == null || raw.trim().isEmpty()) continue;
+            String dom = safeHost(cand);
+            mergeCookieString(raw, dom, cand, headerMap, detailMap);
+        }
+
+        if (jsCookieRaw != null && !jsCookieRaw.trim().isEmpty()) {
+            mergeCookieString(jsCookieRaw, baseHost, pageUrl + "#document.cookie", headerMap, detailMap);
+        }
+
+        CookieBundle bundle = new CookieBundle();
+        bundle.url = pageUrl;
+        bundle.host = baseHost;
+        bundle.rootDomain = rootDomain;
+        bundle.userAgent = userAgent == null ? "" : userAgent;
+        bundle.scannedUrlsCount = candidates.size();
+        bundle.scanAllDomains = scanAllDomains;
+        bundle.totalCount = headerMap.size();
+        bundle.otherCookieDomains.addAll(otherHostsWithCookies);
+
+        StringBuilder headerBuilder = new StringBuilder();
+        JSONObject cfObj = new JSONObject();
+        JSONObject sessionObj = new JSONObject();
+        StringBuilder sessionInline = new StringBuilder();
+
+        for (Map.Entry<String, String> entry : headerMap.entrySet()) {
+            String k = entry.getKey();
+            String v = entry.getValue();
+            if (headerBuilder.length() > 0) headerBuilder.append("; ");
+            headerBuilder.append(k).append('=').append(v);
+
+            String lk = k.toLowerCase(Locale.US);
+            if (lk.equals("cf_clearance")) {
+                bundle.cfClearance = v;
+                tryPut(cfObj, k, v);
+            } else if (lk.equals("__cf_bm")) {
+                bundle.cfBm = v;
+                tryPut(cfObj, k, v);
+            } else if (lk.equals("_cfuvid") || lk.startsWith("cf_chl")) {
+                tryPut(cfObj, k, v);
+            } else if (isSessionCookieName(k)) {
+                bundle.sessionCookieNames.add(k);
+                tryPut(sessionObj, k, v);
+                if (sessionInline.length() > 0) sessionInline.append("; ");
+                sessionInline.append(k).append('=').append(v);
+            }
+        }
+        bundle.headerFormat = headerBuilder.toString();
+
+        JSONArray cookiesArr = new JSONArray();
+        for (CookieRecord rec : detailMap.values()) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("name", rec.name);
+                o.put("value", rec.value);
+                o.put("domain", rec.domain);
+                o.put("source_url", rec.sourceUrl);
+                cookiesArr.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            bundle.jsonCookiesFormat = cookiesArr.toString(2);
+        } catch (Exception e) {
+            bundle.jsonCookiesFormat = cookiesArr.toString();
+        }
+
+        try {
+            JSONObject root = new JSONObject();
+            root.put("url", bundle.url);
+            root.put("host", bundle.host);
+            root.put("root_domain", bundle.rootDomain);
+            root.put("captured_at", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
+            root.put("user_agent", bundle.userAgent);
+            root.put("has_cf_clearance", !bundle.cfClearance.isEmpty());
+            root.put("cf_clearance", bundle.cfClearance);
+            root.put("cf_cookies", cfObj);
+            root.put("session_cookies", sessionObj);
+            root.put("cookie_count", bundle.totalCount);
+            root.put("scanned_urls_count", bundle.scannedUrlsCount);
+            root.put("scan_all_domains", bundle.scanAllDomains);
+            root.put("cookie_header", bundle.headerFormat);
+            root.put("cookies", cookiesArr);
+            if (!bundle.otherCookieDomains.isEmpty()) {
+                JSONArray others = new JSONArray();
+                for (String h : bundle.otherCookieDomains) others.put(h);
+                root.put("other_cookie_domains", others);
+            }
+            bundle.bundleJsonFormat = root.toString(2);
+        } catch (Exception e) {
+            bundle.bundleJsonFormat = "{}";
+        }
+
+        StringBuilder summary = new StringBuilder();
+        summary.append("URL: ").append(bundle.url).append('\n');
+        summary.append("HOST: ").append(bundle.host)
+                .append(" (root: ").append(bundle.rootDomain).append(")\n");
+        summary.append("USER_AGENT: ").append(bundle.userAgent).append('\n');
+        summary.append("CF_CLEARANCE: ")
+                .append(bundle.cfClearance.isEmpty() ? "(BELUM ADA)" : bundle.cfClearance).append('\n');
+        if (!bundle.cfBm.isEmpty()) {
+            summary.append("__CF_BM: ").append(bundle.cfBm).append('\n');
+        }
+        summary.append("SESSION_COOKIES: ")
+                .append(sessionInline.length() == 0 ? "(tidak terdeteksi)" : sessionInline.toString()).append('\n');
+        summary.append("COOKIE: ")
+                .append(bundle.headerFormat.isEmpty() ? "(kosong)" : bundle.headerFormat);
+        bundle.summaryTextFormat = summary.toString();
+
+        return bundle;
+    }
+
+    private String safeGetCookie(CookieManager cm, String url) {
+        try {
+            return cm.getCookie(url);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void mergeCookieString(String raw, String domain, String sourceUrl,
+                                   Map<String, String> headerMap,
+                                   Map<String, CookieRecord> detailMap) {
+        String[] parts = raw.split(";");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty()) continue;
+            int eq = trimmed.indexOf('=');
+            String name = (eq >= 0 ? trimmed.substring(0, eq) : trimmed).trim();
+            String value = eq >= 0 ? trimmed.substring(eq + 1).trim() : "";
+            if (name.isEmpty()) continue;
+
+            if (!headerMap.containsKey(name) || (headerMap.get(name).isEmpty() && !value.isEmpty())) {
+                headerMap.put(name, value);
+            }
+            String detailKey = name + "|" + value;
+            if (!detailMap.containsKey(detailKey)) {
+                CookieRecord rec = new CookieRecord();
+                rec.name = name;
+                rec.value = value;
+                rec.domain = domain;
+                rec.sourceUrl = sourceUrl;
+                detailMap.put(detailKey, rec);
+            }
+        }
+    }
+
+    private void tryPut(JSONObject obj, String key, String value) {
+        try {
+            obj.put(key, value);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void displayCookiesBundleDialog(String pageUrl, String jsCookieRaw,
+                                            String activeUa, CookieBundle initialBundle) {
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(dp(16), dp(10), dp(16), dp(8));
+        layout.setPadding(dp(14), dp(8), dp(14), dp(4));
 
-        TextView info = new TextView(this);
-        info.setText(host + " • " + count + " cookie\n(Termasuk HttpOnly dari WebView CookieManager)");
-        info.setTextSize(12f);
-        info.setTextColor(Color.parseColor("#5F6368"));
-        layout.addView(info);
+        TextView statusView = new TextView(this);
+        statusView.setTextSize(11.5f);
+        statusView.setTextColor(Color.parseColor("#202124"));
+        layout.addView(statusView);
 
-        LinearLayout toggleRow = new LinearLayout(this);
-        toggleRow.setOrientation(LinearLayout.HORIZONTAL);
-        toggleRow.setPadding(0, dp(8), 0, dp(6));
+        CheckBox cbAllDomains = new CheckBox(this);
+        cbAllDomains.setText("Scan semua domain di sesi ini");
+        cbAllDomains.setTextSize(12f);
+        layout.addView(cbAllDomains);
 
-        Button btnHeader = new Button(this);
-        btnHeader.setText("Header");
-        Button btnJson = new Button(this);
-        btnJson.setText("JSON");
-        toggleRow.addView(btnHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        toggleRow.addView(btnJson, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        layout.addView(toggleRow);
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnLengkap = makeSmallTabButton("Lengkap");
+        Button btnRingkas = makeSmallTabButton("Ringkas");
+        row1.addView(btnLengkap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row1.addView(btnRingkas, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        layout.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnHeader = makeSmallTabButton("Header");
+        Button btnJson = makeSmallTabButton("JSON");
+        row2.addView(btnHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(btnJson, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        layout.addView(row2);
 
         ScrollView scroll = new ScrollView(this);
-        TextView cookieText = new TextView(this);
-        cookieText.setTextIsSelectable(true);
-        cookieText.setTypeface(Typeface.MONOSPACE);
-        cookieText.setTextSize(11f);
-        cookieText.setBackgroundColor(Color.parseColor("#F5F5F5"));
-        cookieText.setTextColor(Color.parseColor("#202124"));
-        cookieText.setPadding(dp(10), dp(10), dp(10), dp(10));
-        cookieText.setText(headerFormat);
-        scroll.addView(cookieText);
+        TextView outputView = new TextView(this);
+        outputView.setTextIsSelectable(true);
+        outputView.setTypeface(Typeface.MONOSPACE);
+        outputView.setTextSize(10.5f);
+        outputView.setBackgroundColor(Color.parseColor("#F5F5F5"));
+        outputView.setTextColor(Color.parseColor("#202124"));
+        outputView.setPadding(dp(10), dp(10), dp(10), dp(10));
+        scroll.addView(outputView);
+        layout.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240)));
 
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
-        layout.addView(scroll, scrollLp);
+        // 0=Lengkap, 1=Ringkas, 2=Header, 3=JSON
+        final int[] mode = {0};
+        final CookieBundle[] current = {initialBundle};
 
-        final boolean[] useJson = {false};
+        final Runnable refreshUi = () -> {
+            CookieBundle b = current[0];
+            StringBuilder st = new StringBuilder();
+            st.append(b.host).append(" • ").append(b.totalCount).append(" cookie (")
+                    .append(b.scannedUrlsCount).append(" URL dipindai)\n");
+            st.append("cf_clearance: ").append(b.cfClearance.isEmpty() ? "✗ BELUM ADA" : "✓ ADA");
+            if (!b.cfBm.isEmpty()) st.append("  •  __cf_bm: ✓ ADA");
+            st.append('\n');
+            st.append("Sesi/Auth: ").append(b.sessionCookieNames.isEmpty()
+                    ? "-" : joinList(b.sessionCookieNames, ", "));
+            if (!b.scanAllDomains && !b.otherCookieDomains.isEmpty()) {
+                st.append("\nInfo: ada cookie di ").append(b.otherCookieDomains.size())
+                        .append(" domain lain (centang kotak di bawah).");
+            }
+            statusView.setText(st.toString());
+
+            btnLengkap.setAlpha(mode[0] == 0 ? 1.0f : 0.55f);
+            btnRingkas.setAlpha(mode[0] == 1 ? 1.0f : 0.55f);
+            btnHeader.setAlpha(mode[0] == 2 ? 1.0f : 0.55f);
+            btnJson.setAlpha(mode[0] == 3 ? 1.0f : 0.55f);
+
+            switch (mode[0]) {
+                case 0:
+                    outputView.setText(b.bundleJsonFormat);
+                    break;
+                case 1:
+                    outputView.setText(b.summaryTextFormat);
+                    break;
+                case 2:
+                    outputView.setText(b.headerFormat.isEmpty() ? "(tidak ada cookie)" : b.headerFormat);
+                    break;
+                default:
+                    outputView.setText(b.jsonCookiesFormat);
+                    break;
+            }
+        };
+
+        btnLengkap.setOnClickListener(v -> {
+            mode[0] = 0;
+            refreshUi.run();
+        });
+        btnRingkas.setOnClickListener(v -> {
+            mode[0] = 1;
+            refreshUi.run();
+        });
         btnHeader.setOnClickListener(v -> {
-            useJson[0] = false;
-            cookieText.setText(headerFormat);
-            btnHeader.setAlpha(1.0f);
-            btnJson.setAlpha(0.55f);
+            mode[0] = 2;
+            refreshUi.run();
         });
         btnJson.setOnClickListener(v -> {
-            useJson[0] = true;
-            cookieText.setText(jsonFormat);
-            btnHeader.setAlpha(0.55f);
-            btnJson.setAlpha(1.0f);
+            mode[0] = 3;
+            refreshUi.run();
         });
-        btnJson.setAlpha(0.55f);
+        cbAllDomains.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            current[0] = buildCookieBundle(pageUrl, jsCookieRaw, activeUa, isChecked);
+            refreshUi.run();
+        });
+
+        refreshUi.run();
 
         new AlertDialog.Builder(this)
-                .setTitle("Get Cookies")
+                .setTitle("UA + CF + Cookies")
                 .setView(layout)
                 .setPositiveButton("Salin", (d, w) -> {
-                    copyToClipboard("Cookies", useJson[0] ? jsonFormat : headerFormat);
-                    toast("Cookie (" + (useJson[0] ? "JSON" : "Header") + ") disalin");
+                    CookieBundle b = current[0];
+                    String label;
+                    String content;
+                    switch (mode[0]) {
+                        case 0:
+                            label = "Lengkap";
+                            content = b.bundleJsonFormat;
+                            break;
+                        case 1:
+                            label = "Ringkas";
+                            content = b.summaryTextFormat;
+                            break;
+                        case 2:
+                            label = "Header";
+                            content = b.headerFormat;
+                            break;
+                        default:
+                            label = "JSON";
+                            content = b.jsonCookiesFormat;
+                            break;
+                    }
+                    copyToClipboard("ExtBrowser " + label, content);
+                    toast("Data (" + label + ") disalin");
                 })
-                .setNeutralButton("Simpan .txt", (d, w) -> {
-                    String safeHost = sanitizeFileName(host);
-                    String ext = useJson[0] ? ".json" : ".txt";
+                .setNeutralButton("Simpan File", (d, w) -> {
+                    CookieBundle b = current[0];
+                    String safeHost = sanitizeFileName(b.host.isEmpty() ? "site" : b.host);
                     String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                    String fileName = "cookies_" + safeHost + "_" + stamp + ext;
-                    String content = useJson[0] ? jsonFormat : headerFormat;
-                    String mime = useJson[0] ? "application/json" : "text/plain";
-                    saveRawDownloadWithPermCheck(fileName, mime, content.getBytes(StandardCharsets.UTF_8), url);
+                    String ext;
+                    String mime;
+                    String content;
+                    if (mode[0] == 0) {
+                        ext = ".json";
+                        mime = "application/json";
+                        content = b.bundleJsonFormat;
+                    } else if (mode[0] == 1) {
+                        ext = ".txt";
+                        mime = "text/plain";
+                        content = b.summaryTextFormat;
+                    } else if (mode[0] == 2) {
+                        ext = ".txt";
+                        mime = "text/plain";
+                        content = b.headerFormat;
+                    } else {
+                        ext = ".json";
+                        mime = "application/json";
+                        content = b.jsonCookiesFormat;
+                    }
+                    String fileName = "session_" + safeHost + "_" + stamp + ext;
+                    saveRawDownloadWithPermCheck(fileName, mime, content.getBytes(StandardCharsets.UTF_8), pageUrl);
                 })
                 .setNegativeButton("Tutup", null)
                 .show();
     }
 
-    private String convertCookiesToJson(String headerCookies, String domain) {
-        JSONArray arr = new JSONArray();
-        String[] parts = headerCookies.split(";");
-        for (String part : parts) {
-            String trimmed = part.trim();
-            if (trimmed.isEmpty()) continue;
-            int eq = trimmed.indexOf('=');
-            try {
-                JSONObject obj = new JSONObject();
-                if (eq > 0) {
-                    obj.put("name", trimmed.substring(0, eq).trim());
-                    obj.put("value", trimmed.substring(eq + 1).trim());
-                } else {
-                    obj.put("name", trimmed);
-                    obj.put("value", "");
-                }
-                obj.put("domain", domain);
-                arr.put(obj);
-            } catch (Exception ignored) {
-            }
-        }
-        try {
-            return arr.toString(2);
-        } catch (Exception e) {
-            return arr.toString();
-        }
+    private Button makeSmallTabButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12f);
+        b.setMinHeight(dp(34));
+        b.setMinimumHeight(dp(34));
+        b.setPadding(dp(4), dp(2), dp(4), dp(2));
+        return b;
     }
+
+    private String joinList(List<String> items, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(items.get(i));
+        }
+        return sb.toString();
+    }
+
+    // ==================== RUN JS ====================
 
     private void showRunJsDialog() {
         if (currentTab == null) return;
@@ -1058,6 +1590,8 @@ public class MainActivity extends Activity {
                     .show();
         });
     }
+
+    // ==================== DOWNLOAD MANAGER ====================
 
     private void promptDownload(String url, String userAgent, String contentDisposition,
                                 String mimeType, long contentLength, String referer) {
@@ -1446,6 +1980,13 @@ public class MainActivity extends Activity {
     private void clearAllCookies() {
         CookieManager.getInstance().removeAllCookies(value -> {
             CookieManager.getInstance().flush();
+            synchronized (seenCookieUrls) {
+                seenCookieUrls.clear();
+            }
+            synchronized (seenHosts) {
+                seenHosts.clear();
+            }
+            prefs.edit().remove(KEY_SEEN_HOSTS).apply();
             toast("Semua cookie dihapus");
         });
     }
@@ -1479,10 +2020,12 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         CookieManager.getInstance().flush();
+        saveSeenHosts();
     }
 
     @Override
     protected void onDestroy() {
+        saveSeenHosts();
         try {
             unregisterReceiver(downloadReceiver);
         } catch (Exception ignored) {
@@ -1538,13 +2081,18 @@ public class MainActivity extends Activity {
         return name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
     }
 
-    private String getHostOrDefault(String url) {
+    private String safeHost(String url) {
         try {
             String host = Uri.parse(url).getHost();
-            return (host == null || host.isEmpty()) ? "Halaman" : host;
+            return host == null ? "" : host.toLowerCase(Locale.US);
         } catch (Exception e) {
-            return "Halaman";
+            return "";
         }
+    }
+
+    private String getHostOrDefault(String url) {
+        String h = safeHost(url);
+        return h.isEmpty() ? "Halaman" : h;
     }
 
     private String formatBytes(long bytes) {
