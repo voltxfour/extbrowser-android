@@ -2455,7 +2455,7 @@ public class MainActivity extends Activity {
                     ssb.append("[").append(e.time).append(" ").append(e.level).append("] ")
                             .append(e.message);
                     if (e.source != null && !e.source.isEmpty()) {
-                        ssb.append(" (").append(shortSource(e.source)).append(":").append(e.line).append(")");
+                        ssb.append(" (").append(shortSource(e.source)).append(":").append(String.valueOf(e.line)).append(")");
                     }
                     ssb.append("\n");
                     int color = isErr ? Color.parseColor("#F87171")
