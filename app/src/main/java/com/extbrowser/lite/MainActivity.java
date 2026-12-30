@@ -20,23 +20,34 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.provider.MediaStore;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.util.Base64;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -53,6 +64,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
@@ -96,12 +108,21 @@ public class MainActivity extends Activity {
     private static final String KEY_STRIP_WV = "strip_wv_ua";
     private static final String KEY_LAST_JS = "last_js";
     private static final String KEY_SEEN_HOSTS = "seen_cookie_hosts";
+    private static final String KEY_DT_REMOTE_DEBUG = "dt_remote_debug";
+    private static final String KEY_DT_FLOATING_BTN = "dt_floating_btn";
+    private static final String KEY_DT_PRESERVE_LOG = "dt_preserve_log";
+    private static final String KEY_DT_HOOK_NET = "dt_hook_net";
+
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static final int MAX_SEEN_URLS = 400;
     private static final int MAX_SEEN_HOSTS = 120;
+    private static final int MAX_CONSOLE_LOGS = 250;
+    private static final int MAX_NETWORK_LOGS = 200;
+    private static final int MAX_NETWORK_RENDER = 100;
+    private static final int MAX_DOM_PREVIEW = 60000;
 
     private static final Set<String> MULTI_PART_TLDS = new HashSet<>(Arrays.asList(
             "co.id", "ac.id", "or.id", "web.id", "go.id", "sch.id", "my.id", "biz.id", "net.id",
@@ -125,17 +146,20 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF_PERM = 1003;
 
     private static final int MENU_COOKIES = 1;
-    private static final int MENU_DOWNLOADS = 2;
-    private static final int MENU_DESKTOP = 3;
-    private static final int MENU_STRIP_WV = 4;
-    private static final int MENU_BOOKMARK_ADD = 5;
-    private static final int MENU_BOOKMARKS = 6;
-    private static final int MENU_RUN_JS = 7;
-    private static final int MENU_COPY_URL = 8;
-    private static final int MENU_SHARE = 9;
-    private static final int MENU_CLEAR_CACHE = 10;
-    private static final int MENU_CLEAR_COOKIES = 11;
+    private static final int MENU_DEVTOOLS = 2;
+    private static final int MENU_DT_FLOAT = 3;
+    private static final int MENU_DOWNLOADS = 4;
+    private static final int MENU_DESKTOP = 5;
+    private static final int MENU_STRIP_WV = 6;
+    private static final int MENU_BOOKMARK_ADD = 7;
+    private static final int MENU_BOOKMARKS = 8;
+    private static final int MENU_RUN_JS = 9;
+    private static final int MENU_COPY_URL = 10;
+    private static final int MENU_SHARE = 11;
+    private static final int MENU_CLEAR_CACHE = 12;
+    private static final int MENU_CLEAR_COOKIES = 13;
 
+    private FrameLayout rootLayout;
     private EditText urlBar;
     private ImageButton btnReload;
     private ImageButton btnBack;
@@ -144,15 +168,33 @@ public class MainActivity extends Activity {
     private FrameLayout webContainer;
     private FrameLayout fullscreenContainer;
     private TextView tabCountText;
+    private TextView floatingDevBtn;
 
     private final List<TabItem> tabs = new ArrayList<>();
     private final Set<String> seenCookieUrls = Collections.synchronizedSet(new LinkedHashSet<String>());
     private final Set<String> seenHosts = Collections.synchronizedSet(new LinkedHashSet<String>());
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
     private TabItem currentTab;
     private String mobileUserAgent = "";
     private boolean desktopMode = false;
     private boolean stripWv = false;
+
+    // DevTools state
+    private boolean remoteDebuggingEnabled = false;
+    private boolean floatingDevBtnEnabled = false;
+    private boolean preserveLog = true;
+    private volatile boolean devtoolsHookEnabled = false;
+    private volatile boolean devtoolsRecordNetwork = true;
+    private int lastDevToolsTab = 0; // 0=Console, 1=Network, 2=Elements, 3=Storage, 4=Info
+    private int lastConsoleFilter = 0; // 0=All, 1=Error, 2=Warn, 3=Log
+    private int lastStorageMode = 0; // 0=localStorage, 1=sessionStorage, 2=Cookies
+    private String lastNetworkFilter = "";
+    private String lastSelectorQuery = "";
+    private Runnable activeConsoleRefresh;
+    private Runnable activeNetworkRefresh;
+    private boolean consoleRefreshQueued = false;
+    private boolean networkRefreshQueued = false;
 
     private ValueCallback<Uri[]> fileUploadCallback;
     private View customView;
@@ -168,6 +210,30 @@ public class MainActivity extends Activity {
         String title = "Tab Baru";
         boolean isLoading = false;
         int progress = 0;
+        final List<ConsoleEntry> consoleLogs = new ArrayList<>();
+        final List<NetworkEntry> networkLogs = new ArrayList<>();
+    }
+
+    private static class ConsoleEntry {
+        String level;
+        String message;
+        String source;
+        int line;
+        String time;
+    }
+
+    private static class NetworkEntry {
+        String source; // REQ, FETCH, XHR
+        String method;
+        String url;
+        int status; // 0 = passive intercept, -1 = network error
+        long durationMs;
+        String type;
+        String time;
+        Map<String, String> reqHeaders;
+        String reqBody;
+        Map<String, String> resHeaders;
+        String resBody;
     }
 
     private static class PendingDownload {
@@ -247,8 +313,14 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         desktopMode = prefs.getBoolean(KEY_DESKTOP, false);
         stripWv = prefs.getBoolean(KEY_STRIP_WV, false);
+        remoteDebuggingEnabled = prefs.getBoolean(KEY_DT_REMOTE_DEBUG, false);
+        floatingDevBtnEnabled = prefs.getBoolean(KEY_DT_FLOATING_BTN, false);
+        preserveLog = prefs.getBoolean(KEY_DT_PRESERVE_LOG, true);
+        devtoolsHookEnabled = prefs.getBoolean(KEY_DT_HOOK_NET, false);
+        applyRemoteDebuggingState();
         loadSeenHosts();
 
+        rootLayout = findViewById(R.id.rootLayout);
         urlBar = findViewById(R.id.urlBar);
         btnReload = findViewById(R.id.btnReload);
         ImageButton btnMenu = findViewById(R.id.btnMenu);
@@ -263,6 +335,7 @@ public class MainActivity extends Activity {
         FrameLayout btnTabs = findViewById(R.id.btnTabs);
         tabCountText = findViewById(R.id.tabCountText);
 
+        setupFloatingDevToolsButton();
         CookieManager.getInstance().setAcceptCookie(true);
 
         IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
@@ -370,6 +443,90 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(flags);
     }
 
+    private void applyRemoteDebuggingState() {
+        try {
+            WebView.setWebContentsDebuggingEnabled(remoteDebuggingEnabled);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void setupFloatingDevToolsButton() {
+        TextView btn = new TextView(this);
+        btn.setText("DT");
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(12f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.parseColor("#CC1A73E8"));
+        bg.setStroke(dp(1), Color.parseColor("#88FFFFFF"));
+        btn.setBackground(bg);
+        btn.setElevation(dp(4));
+
+        int size = dp(44);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.bottomMargin = dp(64);
+        lp.rightMargin = dp(12);
+
+        btn.setOnTouchListener(new View.OnTouchListener() {
+            private float startRawX;
+            private float startRawY;
+            private float startX;
+            private float startY;
+            private boolean moved;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startRawX = event.getRawX();
+                        startRawY = event.getRawY();
+                        startX = v.getX();
+                        startY = v.getY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - startRawX;
+                        float dy = event.getRawY() - startRawY;
+                        if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) {
+                            moved = true;
+                        }
+                        if (moved && rootLayout != null) {
+                            float maxX = Math.max(0, rootLayout.getWidth() - v.getWidth());
+                            float maxY = Math.max(0, rootLayout.getHeight() - v.getHeight());
+                            float nx = Math.max(0, Math.min(maxX, startX + dx));
+                            float ny = Math.max(0, Math.min(maxY, startY + dy));
+                            v.setX(nx);
+                            v.setY(ny);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) {
+                            showDevToolsDialog();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+
+        floatingDevBtn = btn;
+        int insertIdx = Math.max(0, rootLayout.getChildCount() - 1);
+        rootLayout.addView(btn, insertIdx, lp);
+        updateFloatingDevBtnVisibility();
+    }
+
+    private void updateFloatingDevBtnVisibility() {
+        if (floatingDevBtn != null) {
+            floatingDevBtn.setVisibility(floatingDevBtnEnabled && customView == null ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private String computeEffectiveUserAgent() {
         if (desktopMode) {
             return DESKTOP_UA;
@@ -421,6 +578,7 @@ public class MainActivity extends Activity {
 
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
         wv.addJavascriptInterface(new BlobDownloaderBridge(), "AndroidDownloader");
+        wv.addJavascriptInterface(new DevToolsBridge(tab), "AndroidDevTools");
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -462,17 +620,47 @@ public class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (request != null && request.getUrl() != null) {
-                    recordCookieUrl(request.getUrl().toString(), false);
+                    String reqUrl = request.getUrl().toString();
+                    recordCookieUrl(reqUrl, false);
+                    if (devtoolsRecordNetwork && (reqUrl.startsWith("http://") || reqUrl.startsWith("https://"))
+                            && !reqUrl.startsWith(HOME_URL)) {
+                        NetworkEntry entry = new NetworkEntry();
+                        entry.source = "REQ";
+                        entry.method = request.getMethod() == null ? "GET" : request.getMethod().toUpperCase(Locale.US);
+                        entry.url = reqUrl;
+                        entry.status = 0;
+                        entry.durationMs = -1L;
+                        entry.type = guessResourceType(reqUrl, request.isForMainFrame());
+                        entry.time = nowTimeShort();
+                        Map<String, String> hdrs = request.getRequestHeaders();
+                        entry.reqHeaders = hdrs == null ? new LinkedHashMap<>() : new LinkedHashMap<>(hdrs);
+                        entry.reqBody = "";
+                        entry.resHeaders = null;
+                        entry.resBody = "";
+                        addNetworkEntry(tab, entry);
+                    }
                 }
                 return null;
             }
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (!preserveLog && url != null && !HOME_URL.equals(url)) {
+                    synchronized (tab.consoleLogs) {
+                        tab.consoleLogs.clear();
+                    }
+                    synchronized (tab.networkLogs) {
+                        tab.networkLogs.clear();
+                    }
+                }
                 tab.url = url;
                 tab.isLoading = true;
                 tab.progress = 10;
                 recordCookieUrl(url, true);
+                if (devtoolsHookEnabled && url != null && !HOME_URL.equals(url)
+                        && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    injectNetworkHook(view);
+                }
                 if (tab == currentTab) {
                     updateToolbarState();
                     if (!urlBar.hasFocus()) {
@@ -487,6 +675,10 @@ public class MainActivity extends Activity {
                 tab.isLoading = false;
                 tab.progress = 100;
                 recordCookieUrl(url, true);
+                if (devtoolsHookEnabled && url != null && !HOME_URL.equals(url)
+                        && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    injectNetworkHook(view);
+                }
                 String t = view.getTitle();
                 if (HOME_URL.equals(url)) {
                     tab.title = "Beranda";
@@ -504,6 +696,15 @@ public class MainActivity extends Activity {
         });
 
         wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                if (cm != null) {
+                    String lvl = cm.messageLevel() == null ? "LOG" : cm.messageLevel().name();
+                    addConsoleEntry(tab, lvl, cm.message(), cm.sourceId(), cm.lineNumber());
+                }
+                return false;
+            }
+
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 tab.progress = newProgress;
@@ -583,6 +784,7 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 fullscreenContainer.setVisibility(View.VISIBLE);
+                updateFloatingDevBtnVisibility();
             }
 
             @Override
@@ -775,12 +977,12 @@ public class MainActivity extends Activity {
                 + ".note{margin-top:28px;font-size:11px;color:#80868b}"
                 + "</style></head><body>"
                 + "<h1>ExtBrowser Lite</h1>"
-                + "<p>WebView ringan &bull; Download &bull; UA + CF + Cookies</p>"
+                + "<p>WebView ringan &bull; Download &bull; UA/CF/Cookies &bull; DevTools</p>"
                 + "<form action='https://www.google.com/search' method='GET'>"
                 + "<input name='q' placeholder='Cari di Google...' autocomplete='off'>"
                 + "<button type='submit'>Cari</button></form>"
                 + "<div class='chips'>" + bmHtml + "</div>"
-                + "<div class='note'>Ketuk ikon kue di bawah untuk menyalin UA, cf_clearance, dan cookie sesi.</div>"
+                + "<div class='note'>Ketuk ikon kue untuk UA/CF/Cookies, atau menu &#8942; &rarr; DevTools.</div>"
                 + "</body></html>";
 
         tab.webView.loadDataWithBaseURL(HOME_URL, html, "text/html", "UTF-8", null);
@@ -794,25 +996,38 @@ public class MainActivity extends Activity {
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu m = menu.getMenu();
         m.add(0, MENU_COOKIES, 0, "Get UA + CF + Cookies");
-        m.add(0, MENU_DOWNLOADS, 1, "Daftar Download");
-        MenuItem desktopItem = m.add(0, MENU_DESKTOP, 2, "Mode Desktop");
+        m.add(0, MENU_DEVTOOLS, 1, "DevTools (Console / Network / DOM)");
+        MenuItem floatItem = m.add(0, MENU_DT_FLOAT, 2, "Tombol Mengambang DT");
+        floatItem.setCheckable(true);
+        floatItem.setChecked(floatingDevBtnEnabled);
+        m.add(0, MENU_DOWNLOADS, 3, "Daftar Download");
+        MenuItem desktopItem = m.add(0, MENU_DESKTOP, 4, "Mode Desktop");
         desktopItem.setCheckable(true);
         desktopItem.setChecked(desktopMode);
-        MenuItem stripWvItem = m.add(0, MENU_STRIP_WV, 3, "Hapus \"; wv\" dari UA");
+        MenuItem stripWvItem = m.add(0, MENU_STRIP_WV, 5, "Hapus \"; wv\" dari UA");
         stripWvItem.setCheckable(true);
         stripWvItem.setChecked(stripWv);
-        m.add(0, MENU_BOOKMARK_ADD, 4, "Bookmark halaman ini");
-        m.add(0, MENU_BOOKMARKS, 5, "Daftar Bookmark");
-        m.add(0, MENU_RUN_JS, 6, "Jalankan JS (UserScript)");
-        m.add(0, MENU_COPY_URL, 7, "Salin URL");
-        m.add(0, MENU_SHARE, 8, "Bagikan URL");
-        m.add(0, MENU_CLEAR_CACHE, 9, "Bersihkan Cache & History");
-        m.add(0, MENU_CLEAR_COOKIES, 10, "Hapus Semua Cookie");
+        m.add(0, MENU_BOOKMARK_ADD, 6, "Bookmark halaman ini");
+        m.add(0, MENU_BOOKMARKS, 7, "Daftar Bookmark");
+        m.add(0, MENU_RUN_JS, 8, "Jalankan JS (UserScript)");
+        m.add(0, MENU_COPY_URL, 9, "Salin URL");
+        m.add(0, MENU_SHARE, 10, "Bagikan URL");
+        m.add(0, MENU_CLEAR_CACHE, 11, "Bersihkan Cache & History");
+        m.add(0, MENU_CLEAR_COOKIES, 12, "Hapus Semua Cookie");
 
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case MENU_COOKIES:
                     showCookiesDialog();
+                    return true;
+                case MENU_DEVTOOLS:
+                    showDevToolsDialog();
+                    return true;
+                case MENU_DT_FLOAT:
+                    floatingDevBtnEnabled = !floatingDevBtnEnabled;
+                    prefs.edit().putBoolean(KEY_DT_FLOATING_BTN, floatingDevBtnEnabled).apply();
+                    updateFloatingDevBtnVisibility();
+                    toast(floatingDevBtnEnabled ? "Tombol DT aktif (bisa digeser)" : "Tombol DT disembunyikan");
                     return true;
                 case MENU_DOWNLOADS:
                     showDownloadsDialog();
@@ -872,6 +1087,1145 @@ public class MainActivity extends Activity {
                 ? "UA tanpa \"; wv\" aktif — selesaikan ulang challenge CF jika perlu"
                 : "UA WebView bawaan aktif");
     }
+
+    // ==================== DEVTOOLS ====================
+
+    private void addConsoleEntry(TabItem tab, String level, String message, String source, int line) {
+        ConsoleEntry e = new ConsoleEntry();
+        e.level = level == null ? "LOG" : level.toUpperCase(Locale.US);
+        e.message = message == null ? "" : message;
+        e.source = source == null ? "" : source;
+        e.line = line;
+        e.time = nowTimeShort();
+        synchronized (tab.consoleLogs) {
+            tab.consoleLogs.add(e);
+            if (tab.consoleLogs.size() > MAX_CONSOLE_LOGS) {
+                tab.consoleLogs.remove(0);
+            }
+        }
+        if (tab == currentTab && activeConsoleRefresh != null && !consoleRefreshQueued) {
+            consoleRefreshQueued = true;
+            uiHandler.postDelayed(() -> {
+                consoleRefreshQueued = false;
+                if (activeConsoleRefresh != null) {
+                    activeConsoleRefresh.run();
+                }
+            }, 250);
+        }
+    }
+
+    private void addNetworkEntry(TabItem tab, NetworkEntry entry) {
+        synchronized (tab.networkLogs) {
+            tab.networkLogs.add(entry);
+            if (tab.networkLogs.size() > MAX_NETWORK_LOGS) {
+                tab.networkLogs.remove(0);
+            }
+        }
+        if (tab == currentTab && activeNetworkRefresh != null && !networkRefreshQueued) {
+            networkRefreshQueued = true;
+            uiHandler.postDelayed(() -> {
+                networkRefreshQueued = false;
+                if (activeNetworkRefresh != null) {
+                    activeNetworkRefresh.run();
+                }
+            }, 400);
+        }
+    }
+
+    private class DevToolsBridge {
+        private final TabItem ownerTab;
+
+        DevToolsBridge(TabItem tab) {
+            this.ownerTab = tab;
+        }
+
+        @JavascriptInterface
+        public void logNetwork(String jsonPayload) {
+            if (!devtoolsHookEnabled || !devtoolsRecordNetwork || jsonPayload == null || jsonPayload.isEmpty()) {
+                return;
+            }
+            try {
+                JSONObject o = new JSONObject(jsonPayload);
+                String url = truncate(o.optString("url", ""), 2000);
+                if (url.isEmpty() || url.startsWith(HOME_URL)) return;
+
+                NetworkEntry entry = new NetworkEntry();
+                entry.source = truncate(o.optString("source", "FETCH"), 12);
+                entry.method = truncate(o.optString("method", "GET").toUpperCase(Locale.US), 16);
+                entry.url = url;
+                entry.status = o.optInt("status", 0);
+                entry.durationMs = o.optLong("duration", -1L);
+                entry.type = entry.source;
+                entry.time = nowTimeShort();
+                entry.reqHeaders = jsonToHeaderMap(o.optJSONObject("reqHeaders"));
+                entry.reqBody = truncate(o.optString("reqBody", ""), 4000);
+                entry.resHeaders = jsonToHeaderMap(o.optJSONObject("resHeaders"));
+                entry.resBody = truncate(o.optString("resBody", ""), 8000);
+                addNetworkEntry(ownerTab, entry);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private Map<String, String> jsonToHeaderMap(JSONObject obj) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (obj == null) return map;
+        Iterator<String> keys = obj.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            map.put(k, truncate(obj.optString(k, ""), 1000));
+        }
+        return map;
+    }
+
+    private void injectNetworkHook(WebView wv) {
+        if (wv == null) return;
+        wv.evaluateJavascript(buildNetworkHookJs(), null);
+    }
+
+    private String buildNetworkHookJs() {
+        return "(function(){"
+                + "if(window.__extDtHooked)return;"
+                + "window.__extDtHooked=true;"
+                + "function absUrl(u){try{return new URL(String(u||''),location.href).href;}catch(e){return String(u||'');}}"
+                + "function trunc(s,n){s=s==null?'':String(s);return s.length>n?s.slice(0,n)+'\\n...[dipotong]':s;}"
+                + "function hdrObj(h){var o={};try{if(h&&h.forEach){h.forEach(function(v,k){o[k]=v;});}else if(Array.isArray(h)){for(var i=0;i<h.length;i++){o[h[i][0]]=h[i][1];}}else if(h&&typeof h==='object'){for(var k in h){if(Object.prototype.hasOwnProperty.call(h,k))o[k]=h[k];}}}catch(e){}return o;}"
+                + "function bodyStr(b){try{if(b==null)return '';if(typeof b==='string')return trunc(b,4000);if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams)return trunc(b.toString(),4000);if(typeof FormData!=='undefined'&&b instanceof FormData){var p=[];b.forEach(function(v,k){p.push(k+'='+(typeof v==='string'?v:'[File]'));});return trunc(p.join('&'),4000);}return '['+(b.constructor&&b.constructor.name||'Body')+']';}catch(e){return '';}}"
+                + "function isTextMime(ct){if(!ct)return true;ct=ct.toLowerCase();return ct.indexOf('json')>=0||ct.indexOf('text')>=0||ct.indexOf('xml')>=0||ct.indexOf('javascript')>=0||ct.indexOf('x-www-form-urlencoded')>=0;}"
+                + "function emit(d){try{if(window.AndroidDevTools&&window.AndroidDevTools.logNetwork)window.AndroidDevTools.logNetwork(JSON.stringify(d));}catch(e){}}"
+                + "if(window.fetch){var origFetch=window.fetch;"
+                + "window.fetch=function(input,init){"
+                + "var t0=Date.now();var url='';var method='GET';var reqH={};var reqB='';"
+                + "try{url=absUrl(typeof input==='string'?input:(input&&input.url?input.url:String(input)));"
+                + "method=(init&&init.method)||(input&&input.method)||'GET';"
+                + "reqH=Object.assign({},hdrObj(input&&input.headers),hdrObj(init&&init.headers));"
+                + "if(init&&init.body!=null)reqB=bodyStr(init.body);}catch(e){}"
+                + "return origFetch.apply(this,arguments).then(function(res){"
+                + "try{var dur=Date.now()-t0;var resH=hdrObj(res.headers);var ct=resH['content-type']||resH['Content-Type']||'';"
+                + "if(isTextMime(ct)){res.clone().text().then(function(txt){"
+                + "emit({source:'FETCH',method:String(method).toUpperCase(),url:url,status:res.status,duration:dur,reqHeaders:reqH,reqBody:reqB,resHeaders:resH,resBody:trunc(txt,8000)});"
+                + "}).catch(function(){"
+                + "emit({source:'FETCH',method:String(method).toUpperCase(),url:url,status:res.status,duration:dur,reqHeaders:reqH,reqBody:reqB,resHeaders:resH,resBody:''});"
+                + "});}else{"
+                + "emit({source:'FETCH',method:String(method).toUpperCase(),url:url,status:res.status,duration:dur,reqHeaders:reqH,reqBody:reqB,resHeaders:resH,resBody:'[binary: '+ct+']'});}"
+                + "}catch(e){}return res;},function(err){"
+                + "try{emit({source:'FETCH',method:String(method).toUpperCase(),url:url,status:-1,duration:Date.now()-t0,reqHeaders:reqH,reqBody:reqB,resHeaders:{},resBody:'ERROR: '+(err&&err.message?err.message:String(err))});}catch(e){}"
+                + "throw err;});};}"
+                + "if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;var xh=XMLHttpRequest.prototype.setRequestHeader;"
+                + "XMLHttpRequest.prototype.open=function(m,u){this.__dt={method:String(m||'GET').toUpperCase(),url:absUrl(u),reqH:{},t0:0};return xo.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.setRequestHeader=function(k,v){try{if(this.__dt)this.__dt.reqH[k]=v;}catch(e){}return xh.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.send=function(body){var self=this;var meta=self.__dt;"
+                + "if(meta){meta.t0=Date.now();meta.reqBody=bodyStr(body);"
+                + "self.addEventListener('loadend',function(){try{var dur=Date.now()-meta.t0;var rawH=self.getAllResponseHeaders()||'';var resH={};"
+                + "rawH.trim().split(/[\\r\\n]+/).forEach(function(line){var idx=line.indexOf(':');if(idx>0)resH[line.slice(0,idx).trim().toLowerCase()]=line.slice(idx+1).trim();});"
+                + "var ct=resH['content-type']||'';var rb='';"
+                + "if((!self.responseType||self.responseType==='text')&&isTextMime(ct)){rb=trunc(self.responseText||'',8000);}"
+                + "else if(self.responseType==='json'){try{rb=trunc(JSON.stringify(self.response),8000);}catch(e){rb='[json]';}}"
+                + "else{rb='[responseType: '+(self.responseType||ct)+']';}"
+                + "emit({source:'XHR',method:meta.method,url:self.responseURL||meta.url,status:self.status,duration:dur,reqHeaders:meta.reqH,reqBody:meta.reqBody,resHeaders:resH,resBody:rb});"
+                + "}catch(e){}});}"
+                + "return xs.apply(this,arguments);};}"
+                + "})();";
+    }
+
+    private void showDevToolsDialog() {
+        if (currentTab == null) return;
+        final TabItem tab = currentTab;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#1E1E1E"));
+        root.setPadding(dp(8), dp(8), dp(8), dp(6));
+
+        // Top tab bar
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabScroll.addView(tabRow);
+        root.addView(tabScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final Button tabConsole = makeDarkButton("Console");
+        final Button tabNetwork = makeDarkButton("Network");
+        final Button tabElements = makeDarkButton("Elements");
+        final Button tabStorage = makeDarkButton("Storage");
+        final Button tabInfo = makeDarkButton("Info");
+        Button[] tabBtns = new Button[]{tabConsole, tabNetwork, tabElements, tabStorage, tabInfo};
+        for (Button b : tabBtns) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+            blp.rightMargin = dp(4);
+            tabRow.addView(b, blp);
+        }
+
+        final View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#3C4043"));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        dlp.topMargin = dp(4);
+        dlp.bottomMargin = dp(6);
+        root.addView(divider, dlp);
+
+        final FrameLayout contentArea = new FrameLayout(this);
+        root.addView(contentArea, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final Runnable updateTabLabels = () -> {
+            int errCount = 0;
+            synchronized (tab.consoleLogs) {
+                for (ConsoleEntry c : tab.consoleLogs) {
+                    if ("ERROR".equals(c.level)) errCount++;
+                }
+            }
+            int netCount;
+            synchronized (tab.networkLogs) {
+                netCount = tab.networkLogs.size();
+            }
+            tabConsole.setText(errCount > 0 ? "Console (" + errCount + "!)" : "Console");
+            tabNetwork.setText("Network (" + netCount + ")");
+            for (int i = 0; i < tabBtns.length; i++) {
+                boolean active = (i == lastDevToolsTab);
+                tabBtns[i].setBackgroundColor(Color.parseColor(active ? "#1A73E8" : "#2D2F31"));
+                tabBtns[i].setTextColor(Color.parseColor(active ? "#FFFFFF" : "#C4C7C5"));
+            }
+        };
+
+        final Runnable[] renderTabHolder = new Runnable[1];
+        renderTabHolder[0] = () -> {
+            activeConsoleRefresh = null;
+            activeNetworkRefresh = null;
+            contentArea.removeAllViews();
+            updateTabLabels.run();
+            switch (lastDevToolsTab) {
+                case 0:
+                    contentArea.addView(buildConsolePanel(tab, updateTabLabels));
+                    break;
+                case 1:
+                    contentArea.addView(buildNetworkPanel(tab, updateTabLabels));
+                    break;
+                case 2:
+                    contentArea.addView(buildElementsPanel(tab));
+                    break;
+                case 3:
+                    contentArea.addView(buildStoragePanel(tab));
+                    break;
+                default:
+                    contentArea.addView(buildInfoPanel(tab));
+                    break;
+            }
+        };
+
+        for (int i = 0; i < tabBtns.length; i++) {
+            final int idx = i;
+            tabBtns[i].setOnClickListener(v -> {
+                lastDevToolsTab = idx;
+                renderTabHolder[0].run();
+            });
+        }
+
+        renderTabHolder[0].run();
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("DevTools — " + getHostOrDefault(tab.url))
+                .setView(root)
+                .setNegativeButton("Tutup", null)
+                .create();
+
+        dialog.setOnDismissListener(d -> {
+            activeConsoleRefresh = null;
+            activeNetworkRefresh = null;
+        });
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            int targetH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.85f);
+            dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, targetH);
+        }
+    }
+
+    private View buildConsolePanel(TabItem tab, Runnable updateTabLabels) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        filterScroll.addView(bar);
+
+        final Button bAll = makeDarkButton("Semua");
+        final Button bErr = makeDarkButton("Error");
+        final Button bWarn = makeDarkButton("Warn");
+        final Button bLog = makeDarkButton("Log");
+        final Button bCopy = makeDarkButton("Salin");
+        final Button bClear = makeDarkButton("Hapus");
+        for (Button b : new Button[]{bAll, bErr, bWarn, bLog, bCopy, bClear}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.rightMargin = dp(4);
+            bar.addView(b, lp);
+        }
+        panel.addView(filterScroll);
+
+        final ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#141517"));
+        final TextView logView = new TextView(this);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextSize(10.5f);
+        logView.setTextIsSelectable(true);
+        logView.setTextColor(Color.parseColor("#E8EAED"));
+        logView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        scroll.addView(logView);
+
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(6);
+        slp.bottomMargin = dp(6);
+        panel.addView(scroll, slp);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        EditText jsInput = new EditText(this);
+        jsInput.setHint("Eksekusi JS... (mis. document.title)");
+        jsInput.setHintTextColor(Color.parseColor("#9AA0A6"));
+        jsInput.setTextColor(Color.parseColor("#FFFFFF"));
+        jsInput.setBackgroundColor(Color.parseColor("#2D2F31"));
+        jsInput.setTypeface(Typeface.MONOSPACE);
+        jsInput.setTextSize(11.5f);
+        jsInput.setSingleLine(true);
+        jsInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        Button btnRun = makeDarkButton("Run");
+        btnRun.setBackgroundColor(Color.parseColor("#1A73E8"));
+        btnRun.setTextColor(Color.WHITE);
+        inputRow.addView(jsInput, new LinearLayout.LayoutParams(0, dp(38), 1f));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        rlp.leftMargin = dp(4);
+        inputRow.addView(btnRun, rlp);
+        panel.addView(inputRow);
+
+        final Runnable refresh = () -> {
+            Button[] fBtns = new Button[]{bAll, bErr, bWarn, bLog};
+            for (int i = 0; i < fBtns.length; i++) {
+                boolean active = (i == lastConsoleFilter);
+                fBtns[i].setBackgroundColor(Color.parseColor(active ? "#3C4043" : "#2D2F31"));
+                fBtns[i].setTextColor(Color.parseColor(active ? "#8AB4F8" : "#C4C7C5"));
+            }
+
+            List<ConsoleEntry> snap;
+            synchronized (tab.consoleLogs) {
+                snap = new ArrayList<>(tab.consoleLogs);
+            }
+
+            SpannableStringBuilder ssb = new SpannableStringBuilder();
+            for (ConsoleEntry c : snap) {
+                if (lastConsoleFilter == 1 && !"ERROR".equals(c.level)) continue;
+                if (lastConsoleFilter == 2 && !"WARNING".equals(c.level)) continue;
+                if (lastConsoleFilter == 3 && !("LOG".equals(c.level) || "INFO".equals(c.level)
+                        || "TIP".equals(c.level) || "DEBUG".equals(c.level)
+                        || "CMD".equals(c.level) || "RES".equals(c.level))) {
+                    continue;
+                }
+                int start = ssb.length();
+                String tag = formatConsoleTag(c.level);
+                ssb.append(c.time).append(' ').append(tag).append(' ').append(c.message);
+                if (c.source != null && !c.source.isEmpty() && !"CMD".equals(c.level) && !"RES".equals(c.level)) {
+                    String shortSrc = c.source;
+                    int sl = shortSrc.lastIndexOf('/');
+                    if (sl >= 0 && sl < shortSrc.length() - 1) shortSrc = shortSrc.substring(sl + 1);
+                    if (shortSrc.length() > 30) shortSrc = shortSrc.substring(0, 30) + "…";
+                    ssb.append("  (").append(shortSrc).append(':').append(String.valueOf(c.line)).append(')');
+                }
+                ssb.append('\n');
+                int color = consoleLevelColor(c.level);
+                ssb.setSpan(new ForegroundColorSpan(color), start, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (ssb.length() == 0) {
+                ssb.append("(belum ada log console)");
+            }
+            logView.setText(ssb);
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            updateTabLabels.run();
+        };
+
+        activeConsoleRefresh = refresh;
+
+        bAll.setOnClickListener(v -> { lastConsoleFilter = 0; refresh.run(); });
+        bErr.setOnClickListener(v -> { lastConsoleFilter = 1; refresh.run(); });
+        bWarn.setOnClickListener(v -> { lastConsoleFilter = 2; refresh.run(); });
+        bLog.setOnClickListener(v -> { lastConsoleFilter = 3; refresh.run(); });
+        bClear.setOnClickListener(v -> {
+            synchronized (tab.consoleLogs) {
+                tab.consoleLogs.clear();
+            }
+            refresh.run();
+        });
+        bCopy.setOnClickListener(v -> {
+            copyToClipboard("Console Log", logView.getText().toString());
+            toast("Log console disalin");
+        });
+
+        btnRun.setOnClickListener(v -> {
+            String code = jsInput.getText().toString().trim();
+            if (code.isEmpty()) return;
+            addConsoleEntry(tab, "CMD", "> " + code, "", 0);
+            jsInput.setText("");
+            tab.webView.evaluateJavascript(code, res -> {
+                addConsoleEntry(tab, "RES", "← " + (res == null ? "undefined" : res), "", 0);
+                refresh.run();
+            });
+            refresh.run();
+        });
+
+        refresh.run();
+        return panel;
+    }
+
+    private View buildNetworkPanel(TabItem tab, Runnable updateTabLabels) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+
+        EditText filterInput = new EditText(this);
+        filterInput.setHint("Filter URL / method / status...");
+        filterInput.setHintTextColor(Color.parseColor("#9AA0A6"));
+        filterInput.setTextColor(Color.WHITE);
+        filterInput.setBackgroundColor(Color.parseColor("#2D2F31"));
+        filterInput.setTextSize(11.5f);
+        filterInput.setSingleLine(true);
+        filterInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        filterInput.setText(lastNetworkFilter);
+        panel.addView(filterInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+
+        HorizontalScrollView actScroll = new HorizontalScrollView(this);
+        actScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout actBar = new LinearLayout(this);
+        actBar.setOrientation(LinearLayout.HORIZONTAL);
+        actScroll.addView(actBar);
+
+        final Button bRec = makeDarkButton(devtoolsRecordNetwork ? "● Rec" : "❚❚ Pause");
+        final Button bHook = makeDarkButton(devtoolsHookEnabled ? "Hook ON" : "Hook OFF");
+        final Button bRefresh = makeDarkButton("Refresh");
+        final Button bCopyAll = makeDarkButton("Salin");
+        final Button bClear = makeDarkButton("Hapus");
+        for (Button b : new Button[]{bRec, bHook, bRefresh, bCopyAll, bClear}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.rightMargin = dp(4);
+            actBar.addView(b, lp);
+        }
+        LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ablp.topMargin = dp(4);
+        ablp.bottomMargin = dp(4);
+        panel.addView(actScroll, ablp);
+
+        TextView noteView = new TextView(this);
+        noteView.setTextSize(10f);
+        noteView.setTextColor(Color.parseColor("#9AA0A6"));
+        noteView.setText("Ketuk item untuk detail & Salin cURL. Hook fetch/XHR mati bawaan agar aman dari CF.");
+        panel.addView(noteView);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#141517"));
+        final LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(listBox);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(4);
+        panel.addView(scroll, slp);
+
+        final Runnable refresh = () -> {
+            bRec.setText(devtoolsRecordNetwork ? "● Rec" : "❚❚ Pause");
+            bRec.setTextColor(Color.parseColor(devtoolsRecordNetwork ? "#81C995" : "#FDD663"));
+            bHook.setText(devtoolsHookEnabled ? "Hook ON" : "Hook OFF");
+            bHook.setBackgroundColor(Color.parseColor(devtoolsHookEnabled ? "#1E4D2B" : "#2D2F31"));
+            bHook.setTextColor(Color.parseColor(devtoolsHookEnabled ? "#81C995" : "#C4C7C5"));
+
+            listBox.removeAllViews();
+            List<NetworkEntry> snap;
+            synchronized (tab.networkLogs) {
+                snap = new ArrayList<>(tab.networkLogs);
+            }
+            String q = lastNetworkFilter == null ? "" : lastNetworkFilter.trim().toLowerCase(Locale.US);
+            int shown = 0;
+            for (int i = snap.size() - 1; i >= 0 && shown < MAX_NETWORK_RENDER; i--) {
+                final NetworkEntry e = snap.get(i);
+                String hay = (e.method + " " + e.url + " " + e.status + " " + e.source).toLowerCase(Locale.US);
+                if (!q.isEmpty() && !hay.contains(q)) continue;
+                shown++;
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(8), dp(6), dp(8), dp(6));
+                row.setOnClickListener(v -> showNetworkDetailDialog(e));
+
+                TextView top = new TextView(this);
+                top.setTypeface(Typeface.MONOSPACE);
+                top.setTextSize(10.5f);
+                String statusStr = e.status > 0 ? String.valueOf(e.status) : (e.status == -1 ? "ERR" : "---");
+                String durStr = e.durationMs >= 0 ? " " + e.durationMs + "ms" : "";
+                top.setText(e.time + " [" + e.source + "] " + e.method + " " + statusStr + durStr);
+                if (e.status >= 400 || e.status == -1) {
+                    top.setTextColor(Color.parseColor("#F28B82"));
+                } else if (e.status >= 300) {
+                    top.setTextColor(Color.parseColor("#FDD663"));
+                } else if (e.status >= 200) {
+                    top.setTextColor(Color.parseColor("#81C995"));
+                } else {
+                    top.setTextColor(Color.parseColor("#8AB4F8"));
+                }
+
+                TextView sub = new TextView(this);
+                sub.setTypeface(Typeface.MONOSPACE);
+                sub.setTextSize(10f);
+                sub.setTextColor(Color.parseColor("#E8EAED"));
+                sub.setSingleLine(true);
+                sub.setText(e.url);
+
+                row.addView(top);
+                row.addView(sub);
+                listBox.addView(row);
+
+                View sep = new View(this);
+                sep.setBackgroundColor(Color.parseColor("#2A2B2E"));
+                listBox.addView(sep, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+            }
+            if (shown == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("(belum ada request yang cocok)");
+                empty.setTextColor(Color.parseColor("#9AA0A6"));
+                empty.setTextSize(11f);
+                empty.setPadding(dp(10), dp(12), dp(10), dp(12));
+                listBox.addView(empty);
+            }
+            updateTabLabels.run();
+        };
+
+        activeNetworkRefresh = refresh;
+
+        filterInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                lastNetworkFilter = s == null ? "" : s.toString();
+                refresh.run();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {}
+        });
+
+        bRec.setOnClickListener(v -> {
+            devtoolsRecordNetwork = !devtoolsRecordNetwork;
+            refresh.run();
+        });
+        bHook.setOnClickListener(v -> {
+            devtoolsHookEnabled = !devtoolsHookEnabled;
+            prefs.edit().putBoolean(KEY_DT_HOOK_NET, devtoolsHookEnabled).apply();
+            if (devtoolsHookEnabled) {
+                injectNetworkHook(tab.webView);
+                toast("Hook fetch/XHR aktif (reload jika request awal belum tertangkap)");
+            } else {
+                toast("Hook dimatikan (reload halaman untuk bersih total)");
+            }
+            refresh.run();
+        });
+        bRefresh.setOnClickListener(v -> refresh.run());
+        bClear.setOnClickListener(v -> {
+            synchronized (tab.networkLogs) {
+                tab.networkLogs.clear();
+            }
+            refresh.run();
+        });
+        bCopyAll.setOnClickListener(v -> {
+            StringBuilder sb = new StringBuilder();
+            synchronized (tab.networkLogs) {
+                for (NetworkEntry e : tab.networkLogs) {
+                    String st = e.status > 0 ? String.valueOf(e.status) : (e.status == -1 ? "ERR" : "---");
+                    sb.append(e.time).append(" [").append(e.source).append("] ")
+                            .append(e.method).append(' ').append(st).append(' ').append(e.url).append('\n');
+                }
+            }
+            copyToClipboard("Network Log", sb.toString());
+            toast("Daftar network disalin");
+        });
+
+        refresh.run();
+        return panel;
+    }
+
+    private void showNetworkDetailDialog(NetworkEntry e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== REQUEST ===\n");
+        sb.append("URL: ").append(e.url).append('\n');
+        sb.append("Method: ").append(e.method).append("  |  Source: ").append(e.source)
+                .append("  |  Type: ").append(e.type == null ? "-" : e.type).append('\n');
+        sb.append("Time: ").append(e.time);
+        if (e.status > 0) sb.append("  |  Status: ").append(e.status);
+        else if (e.status == -1) sb.append("  |  Status: ERROR");
+        if (e.durationMs >= 0) sb.append("  |  Duration: ").append(e.durationMs).append("ms");
+        sb.append("\n\n--- Request Headers ---\n");
+        sb.append(formatHeaderMap(e.reqHeaders));
+        if (e.reqBody != null && !e.reqBody.isEmpty()) {
+            sb.append("\n--- Request Body ---\n").append(e.reqBody).append('\n');
+        }
+        if (e.resHeaders != null && !e.resHeaders.isEmpty()) {
+            sb.append("\n--- Response Headers ---\n").append(formatHeaderMap(e.resHeaders));
+        }
+        if (e.resBody != null && !e.resBody.isEmpty()) {
+            sb.append("\n--- Response Body ---\n").append(e.resBody).append('\n');
+        }
+        if ("REQ".equals(e.source)) {
+            sb.append("\n(Catatan: mode pasif tidak menampilkan status/response body. Aktifkan \"Hook ON\" di tab Network untuk menangkap fetch/XHR lengkap.)");
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#141517"));
+        TextView tv = new TextView(this);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(10.5f);
+        tv.setTextIsSelectable(true);
+        tv.setTextColor(Color.parseColor("#E8EAED"));
+        tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        tv.setText(sb.toString());
+        scroll.addView(tv);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(e.method + " " + getHostOrDefault(e.url))
+                .setView(scroll)
+                .setPositiveButton("Salin cURL", (d, w) -> {
+                    copyToClipboard("cURL", buildCurlCommand(e));
+                    toast("Perintah cURL disalin");
+                })
+                .setNeutralButton("Salin URL", (d, w) -> {
+                    copyToClipboard("URL", e.url);
+                    toast("URL disalin");
+                });
+
+        if (e.resBody != null && !e.resBody.isEmpty()) {
+            builder.setNegativeButton("Simpan Resp", (d, w) -> {
+                String safeHost = sanitizeFileName(getHostOrDefault(e.url));
+                String fname = "resp_" + safeHost + "_" + System.currentTimeMillis() + ".txt";
+                saveRawDownloadWithPermCheck(fname, "text/plain",
+                        e.resBody.getBytes(StandardCharsets.UTF_8), e.url);
+            });
+        } else {
+            builder.setNegativeButton("Tutup", null);
+        }
+        builder.show();
+    }
+
+    private View buildElementsPanel(TabItem tab) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+
+        HorizontalScrollView btnScroll = new HorizontalScrollView(this);
+        btnScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnScroll.addView(btnRow);
+
+        Button bHtml = makeDarkButton("HTML");
+        Button bForms = makeDarkButton("Forms");
+        Button bLinks = makeDarkButton("Links");
+        Button bScripts = makeDarkButton("Scripts");
+        Button bMeta = makeDarkButton("Meta");
+        Button bSave = makeDarkButton("Simpan .html");
+        Button bCopy = makeDarkButton("Salin");
+        for (Button b : new Button[]{bHtml, bForms, bLinks, bScripts, bMeta, bSave, bCopy}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.rightMargin = dp(4);
+            btnRow.addView(b, lp);
+        }
+        panel.addView(btnScroll);
+
+        LinearLayout selRow = new LinearLayout(this);
+        selRow.setOrientation(LinearLayout.HORIZONTAL);
+        EditText selInput = new EditText(this);
+        selInput.setHint("CSS selector (mis. form, meta, input[name])");
+        selInput.setHintTextColor(Color.parseColor("#9AA0A6"));
+        selInput.setTextColor(Color.WHITE);
+        selInput.setBackgroundColor(Color.parseColor("#2D2F31"));
+        selInput.setTypeface(Typeface.MONOSPACE);
+        selInput.setTextSize(11f);
+        selInput.setSingleLine(true);
+        selInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        selInput.setText(lastSelectorQuery);
+        Button bQuery = makeDarkButton("Cari");
+        bQuery.setBackgroundColor(Color.parseColor("#1A73E8"));
+        bQuery.setTextColor(Color.WHITE);
+        selRow.addView(selInput, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        qlp.leftMargin = dp(4);
+        selRow.addView(bQuery, qlp);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srlp.topMargin = dp(6);
+        srlp.bottomMargin = dp(6);
+        panel.addView(selRow, srlp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#141517"));
+        final TextView out = new TextView(this);
+        out.setTypeface(Typeface.MONOSPACE);
+        out.setTextSize(10.5f);
+        out.setTextIsSelectable(true);
+        out.setTextColor(Color.parseColor("#E8EAED"));
+        out.setPadding(dp(8), dp(8), dp(8), dp(8));
+        out.setText("Memuat DOM...");
+        scroll.addView(out);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final Runnable loadHtml = () -> tab.webView.evaluateJavascript(
+                "document.documentElement ? document.documentElement.outerHTML : ''",
+                raw -> {
+                    String html = decodeJsString(raw);
+                    if (html.length() > MAX_DOM_PREVIEW) {
+                        out.setText(html.substring(0, MAX_DOM_PREVIEW)
+                                + "\n\n...[dipotong dari " + html.length()
+                                + " karakter. Ketuk 'Simpan .html' untuk file penuh]");
+                    } else {
+                        out.setText(html.isEmpty() ? "(DOM kosong)" : html);
+                    }
+                });
+
+        bHtml.setOnClickListener(v -> loadHtml.run());
+        bForms.setOnClickListener(v -> tab.webView.evaluateJavascript(
+                "(function(){var fs=document.forms;if(!fs.length)return '(tidak ada form)';var o=[];"
+                        + "for(var i=0;i<fs.length;i++){var f=fs[i];o.push('FORM #'+(i+1)+' ['+(f.method||'GET').toUpperCase()+'] '+f.action);"
+                        + "var els=f.querySelectorAll('input,select,textarea,button');"
+                        + "for(var j=0;j<els.length;j++){var e=els[j];o.push('  - '+e.tagName.toLowerCase()+' name='+(e.name||'-')+' type='+(e.type||'-')+' id='+(e.id||'-'));}}"
+                        + "return o.join('\\n');})()",
+                raw -> out.setText(decodeJsString(raw))));
+        bLinks.setOnClickListener(v -> tab.webView.evaluateJavascript(
+                "(function(){var as=document.querySelectorAll('a[href]');var o=['Total link: '+as.length];"
+                        + "for(var i=0;i<Math.min(as.length,150);i++){o.push((i+1)+'. '+as[i].href);}"
+                        + "return o.join('\\n');})()",
+                raw -> out.setText(decodeJsString(raw))));
+        bScripts.setOnClickListener(v -> tab.webView.evaluateJavascript(
+                "(function(){var sc=document.scripts;var o=[];var inl=0;"
+                        + "for(var i=0;i<sc.length;i++){if(sc[i].src)o.push('[EXT] '+sc[i].src);else inl++;}"
+                        + "o.unshift('Total script: '+sc.length+' (inline: '+inl+')');return o.join('\\n');})()",
+                raw -> out.setText(decodeJsString(raw))));
+        bMeta.setOnClickListener(v -> tab.webView.evaluateJavascript(
+                "(function(){var ms=document.querySelectorAll('meta');var o=[];"
+                        + "for(var i=0;i<ms.length;i++){o.push(ms[i].outerHTML);}return o.length?o.join('\\n'):'(tidak ada meta)';})()",
+                raw -> out.setText(decodeJsString(raw))));
+        bQuery.setOnClickListener(v -> {
+            String sel = selInput.getText().toString().trim();
+            lastSelectorQuery = sel;
+            if (sel.isEmpty()) return;
+            String js = "(function(){try{var els=document.querySelectorAll(" + JSONObject.quote(sel) + ");"
+                    + "var o=['Match: '+els.length];"
+                    + "for(var i=0;i<Math.min(els.length,80);i++){var h=els[i].outerHTML;o.push('--- ['+(i+1)+'] ---\\n'+(h.length>1500?h.slice(0,1500)+'...':h));}"
+                    + "return o.join('\\n');}catch(e){return 'Selector error: '+e.message;}})()";
+            tab.webView.evaluateJavascript(js, raw -> out.setText(decodeJsString(raw)));
+        });
+        bSave.setOnClickListener(v -> tab.webView.evaluateJavascript(
+                "document.documentElement ? document.documentElement.outerHTML : ''",
+                raw -> {
+                    String html = decodeJsString(raw);
+                    if (html.isEmpty()) {
+                        toast("DOM kosong");
+                        return;
+                    }
+                    String safeHost = sanitizeFileName(getHostOrDefault(tab.url));
+                    String fname = "dom_" + safeHost + "_" + System.currentTimeMillis() + ".html";
+                    saveRawDownloadWithPermCheck(fname, "text/html",
+                            html.getBytes(StandardCharsets.UTF_8), tab.url);
+                }));
+        bCopy.setOnClickListener(v -> {
+            copyToClipboard("DOM", out.getText().toString());
+            toast("Isi panel Elements disalin");
+        });
+
+        loadHtml.run();
+        return panel;
+    }
+
+    private View buildStoragePanel(TabItem tab) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+
+        HorizontalScrollView btnScroll = new HorizontalScrollView(this);
+        btnScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        btnScroll.addView(bar);
+
+        final Button bLs = makeDarkButton("localStorage");
+        final Button bSs = makeDarkButton("sessionStorage");
+        final Button bCk = makeDarkButton("Cookies");
+        final Button bBundle = makeDarkButton("UA+CF+Cookie");
+        final Button bSet = makeDarkButton("+ Set");
+        final Button bCopy = makeDarkButton("Salin");
+        final Button bClear = makeDarkButton("Hapus LS/SS");
+        for (Button b : new Button[]{bLs, bSs, bCk, bBundle, bSet, bCopy, bClear}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            lp.rightMargin = dp(4);
+            bar.addView(b, lp);
+        }
+        panel.addView(btnScroll);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#141517"));
+        final TextView out = new TextView(this);
+        out.setTypeface(Typeface.MONOSPACE);
+        out.setTextSize(10.5f);
+        out.setTextIsSelectable(true);
+        out.setTextColor(Color.parseColor("#E8EAED"));
+        out.setPadding(dp(8), dp(8), dp(8), dp(8));
+        scroll.addView(out);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(6);
+        panel.addView(scroll, slp);
+
+        final Runnable refresh = () -> {
+            Button[] modeBtns = new Button[]{bLs, bSs, bCk};
+            for (int i = 0; i < modeBtns.length; i++) {
+                boolean active = (i == lastStorageMode);
+                modeBtns[i].setBackgroundColor(Color.parseColor(active ? "#3C4043" : "#2D2F31"));
+                modeBtns[i].setTextColor(Color.parseColor(active ? "#8AB4F8" : "#C4C7C5"));
+            }
+            if (lastStorageMode == 0 || lastStorageMode == 1) {
+                String storeName = lastStorageMode == 0 ? "localStorage" : "sessionStorage";
+                String js = "(function(){try{var s=" + storeName + ";var o={};"
+                        + "for(var i=0;i<s.length;i++){var k=s.key(i);o[k]=s.getItem(k);}"
+                        + "return JSON.stringify(o,null,2);}catch(e){return 'Error: '+e.message;}})()";
+                tab.webView.evaluateJavascript(js, raw -> {
+                    String txt = decodeJsString(raw);
+                    out.setText(txt.isEmpty() || "{}".equals(txt) ? "(" + storeName + " kosong)" : txt);
+                });
+            } else {
+                CookieManager.getInstance().flush();
+                String nativeCk = safeGetCookie(CookieManager.getInstance(), tab.url);
+                tab.webView.evaluateJavascript("document.cookie", raw -> {
+                    String docCk = decodeJsString(raw);
+                    out.setText("=== CookieManager (termasuk HttpOnly) ===\n"
+                            + (nativeCk == null || nativeCk.isEmpty() ? "(kosong)" : nativeCk)
+                            + "\n\n=== document.cookie ===\n"
+                            + (docCk.isEmpty() ? "(kosong)" : docCk));
+                });
+            }
+        };
+
+        bLs.setOnClickListener(v -> { lastStorageMode = 0; refresh.run(); });
+        bSs.setOnClickListener(v -> { lastStorageMode = 1; refresh.run(); });
+        bCk.setOnClickListener(v -> { lastStorageMode = 2; refresh.run(); });
+        bBundle.setOnClickListener(v -> showCookiesDialog());
+        bCopy.setOnClickListener(v -> {
+            copyToClipboard("Storage", out.getText().toString());
+            toast("Isi storage disalin");
+        });
+        bSet.setOnClickListener(v -> {
+            LinearLayout form = new LinearLayout(this);
+            form.setOrientation(LinearLayout.VERTICAL);
+            form.setPadding(dp(16), dp(8), dp(16), dp(4));
+            EditText keyEt = new EditText(this);
+            keyEt.setHint("Key");
+            EditText valEt = new EditText(this);
+            valEt.setHint("Value");
+            form.addView(keyEt);
+            form.addView(valEt);
+            String storeName = lastStorageMode == 1 ? "sessionStorage" : "localStorage";
+            new AlertDialog.Builder(this)
+                    .setTitle("Set " + storeName)
+                    .setView(form)
+                    .setPositiveButton("Simpan", (d, w) -> {
+                        String k = keyEt.getText().toString();
+                        String val = valEt.getText().toString();
+                        if (k.isEmpty()) return;
+                        String js = storeName + ".setItem(" + JSONObject.quote(k) + "," + JSONObject.quote(val) + ")";
+                        tab.webView.evaluateJavascript(js, r -> {
+                            toast(storeName + " diperbarui");
+                            refresh.run();
+                        });
+                    })
+                    .setNegativeButton("Batal", null)
+                    .show();
+        });
+        bClear.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Hapus Storage?")
+                .setMessage("Bersihkan localStorage & sessionStorage di situs ini?")
+                .setPositiveButton("Hapus", (d, w) -> tab.webView.evaluateJavascript(
+                        "(function(){try{localStorage.clear();sessionStorage.clear();}catch(e){}})()",
+                        r -> {
+                            toast("localStorage & sessionStorage dihapus");
+                            refresh.run();
+                        }))
+                .setNegativeButton("Batal", null)
+                .show());
+
+        refresh.run();
+        return panel;
+    }
+
+    private View buildInfoPanel(TabItem tab) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(4), dp(4), dp(4), dp(8));
+        scroll.addView(panel);
+
+        CheckBox cbRemote = new CheckBox(this);
+        cbRemote.setText("Remote Debugging (chrome://inspect via ADB)");
+        cbRemote.setTextColor(Color.WHITE);
+        cbRemote.setTextSize(12f);
+        cbRemote.setChecked(remoteDebuggingEnabled);
+        cbRemote.setOnCheckedChangeListener((bv, checked) -> {
+            remoteDebuggingEnabled = checked;
+            prefs.edit().putBoolean(KEY_DT_REMOTE_DEBUG, checked).apply();
+            applyRemoteDebuggingState();
+            toast(checked ? "Remote debugging aktif" : "Remote debugging nonaktif");
+        });
+        panel.addView(cbRemote);
+
+        CheckBox cbFloat = new CheckBox(this);
+        cbFloat.setText("Tombol mengambang DevTools (DT)");
+        cbFloat.setTextColor(Color.WHITE);
+        cbFloat.setTextSize(12f);
+        cbFloat.setChecked(floatingDevBtnEnabled);
+        cbFloat.setOnCheckedChangeListener((bv, checked) -> {
+            floatingDevBtnEnabled = checked;
+            prefs.edit().putBoolean(KEY_DT_FLOATING_BTN, checked).apply();
+            updateFloatingDevBtnVisibility();
+        });
+        panel.addView(cbFloat);
+
+        CheckBox cbPreserve = new CheckBox(this);
+        cbPreserve.setText("Preserve Log (simpan Console & Network saat redirect/reload)");
+        cbPreserve.setTextColor(Color.WHITE);
+        cbPreserve.setTextSize(12f);
+        cbPreserve.setChecked(preserveLog);
+        cbPreserve.setOnCheckedChangeListener((bv, checked) -> {
+            preserveLog = checked;
+            prefs.edit().putBoolean(KEY_DT_PRESERVE_LOG, checked).apply();
+        });
+        panel.addView(cbPreserve);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, dp(6), 0, dp(8));
+        Button bCopyInfo = makeDarkButton("Salin Info");
+        Button bExportLogs = makeDarkButton("Simpan Log .txt");
+        Button bReload = makeDarkButton("Reload");
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        blp.rightMargin = dp(4);
+        btnRow.addView(bCopyInfo, blp);
+        btnRow.addView(bExportLogs, blp);
+        btnRow.addView(bReload, new LinearLayout.LayoutParams(0, dp(34), 1f));
+        panel.addView(btnRow);
+
+        final TextView infoView = new TextView(this);
+        infoView.setTypeface(Typeface.MONOSPACE);
+        infoView.setTextSize(10.5f);
+        infoView.setTextIsSelectable(true);
+        infoView.setBackgroundColor(Color.parseColor("#141517"));
+        infoView.setTextColor(Color.parseColor("#E8EAED"));
+        infoView.setPadding(dp(10), dp(10), dp(10), dp(10));
+        infoView.setText("Mengambil info...");
+        panel.addView(infoView);
+
+        String ua = tab.webView.getSettings().getUserAgentString();
+        String ck = safeGetCookie(CookieManager.getInstance(), tab.url);
+        boolean hasCf = ck != null && ck.contains("cf_clearance=");
+        int ckCount = (ck == null || ck.trim().isEmpty()) ? 0 : ck.split(";").length;
+
+        String js = "(function(){try{return JSON.stringify({"
+                + "href:location.href,"
+                + "title:document.title,"
+                + "referrer:document.referrer,"
+                + "platform:navigator.platform,"
+                + "language:navigator.language,"
+                + "webdriver:navigator.webdriver,"
+                + "viewport:window.innerWidth+'x'+window.innerHeight,"
+                + "screen:screen.width+'x'+screen.height,"
+                + "dpr:window.devicePixelRatio,"
+                + "cookiesLen:document.cookie.length,"
+                + "online:navigator.onLine"
+                + "});}catch(e){return '{}';}})()";
+
+        tab.webView.evaluateJavascript(js, raw -> {
+            StringBuilder sb = new StringBuilder();
+            sb.append("URL: ").append(tab.url).append('\n');
+            sb.append("Host: ").append(getHostOrDefault(tab.url)).append('\n');
+            sb.append("Mode: ").append(desktopMode ? "Desktop" : (stripWv ? "Mobile (tanpa ; wv)" : "Mobile (WebView bawaan)")).append('\n');
+            sb.append("User-Agent:\n").append(ua).append("\n\n");
+            sb.append("cf_clearance (URL aktif): ").append(hasCf ? "ADA" : "TIDAK ADA").append('\n');
+            sb.append("Jumlah cookie (URL aktif): ").append(ckCount).append('\n');
+            sb.append("Hook fetch/XHR: ").append(devtoolsHookEnabled ? "ON" : "OFF").append('\n');
+            sb.append("Remote debug: ").append(remoteDebuggingEnabled ? "ON" : "OFF").append("\n\n");
+            try {
+                JSONObject o = new JSONObject(decodeJsString(raw));
+                sb.append("Title: ").append(o.optString("title")).append('\n');
+                sb.append("Referrer: ").append(o.optString("referrer")).append('\n');
+                sb.append("Platform: ").append(o.optString("platform")).append('\n');
+                sb.append("Language: ").append(o.optString("language")).append('\n');
+                sb.append("navigator.webdriver: ").append(o.opt("webdriver")).append('\n');
+                sb.append("Viewport: ").append(o.optString("viewport"))
+                        .append("  |  Screen: ").append(o.optString("screen"))
+                        .append("  |  DPR: ").append(o.optString("dpr")).append('\n');
+                sb.append("document.cookie len: ").append(o.optInt("cookiesLen")).append('\n');
+                sb.append("Online: ").append(o.optBoolean("online"));
+            } catch (Exception ignored) {
+            }
+            infoView.setText(sb.toString());
+        });
+
+        bCopyInfo.setOnClickListener(v -> {
+            copyToClipboard("DevTools Info", infoView.getText().toString());
+            toast("Info disalin");
+        });
+        bReload.setOnClickListener(v -> {
+            tab.webView.reload();
+            toast("Memuat ulang halaman...");
+        });
+        bExportLogs.setOnClickListener(v -> {
+            StringBuilder exp = new StringBuilder();
+            exp.append("=== INFO ===\n").append(infoView.getText().toString()).append("\n\n");
+            exp.append("=== CONSOLE ===\n");
+            synchronized (tab.consoleLogs) {
+                for (ConsoleEntry c : tab.consoleLogs) {
+                    exp.append(c.time).append(' ').append(formatConsoleTag(c.level))
+                            .append(' ').append(c.message).append('\n');
+                }
+            }
+            exp.append("\n=== NETWORK ===\n");
+            synchronized (tab.networkLogs) {
+                for (NetworkEntry e : tab.networkLogs) {
+                    String st = e.status > 0 ? String.valueOf(e.status) : (e.status == -1 ? "ERR" : "---");
+                    exp.append(e.time).append(" [").append(e.source).append("] ")
+                            .append(e.method).append(' ').append(st).append(' ').append(e.url).append('\n');
+                }
+            }
+            String safeHost = sanitizeFileName(getHostOrDefault(tab.url));
+            String fname = "devtools_" + safeHost + "_" + System.currentTimeMillis() + ".txt";
+            saveRawDownloadWithPermCheck(fname, "text/plain",
+                    exp.toString().getBytes(StandardCharsets.UTF_8), tab.url);
+        });
+
+        return scroll;
+    }
+
+    private Button makeDarkButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(11f);
+        b.setTextColor(Color.parseColor("#E8EAED"));
+        b.setBackgroundColor(Color.parseColor("#2D2F31"));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
+        return b;
+    }
+
+    private String formatConsoleTag(String level) {
+        if ("ERROR".equals(level)) return "[ERR]";
+        if ("WARNING".equals(level)) return "[WARN]";
+        if ("CMD".equals(level)) return "[CMD]";
+        if ("RES".equals(level)) return "[RES]";
+        return "[" + level + "]";
+    }
+
+    private int consoleLevelColor(String level) {
+        if ("ERROR".equals(level)) return Color.parseColor("#F28B82");
+        if ("WARNING".equals(level)) return Color.parseColor("#FDD663");
+        if ("CMD".equals(level)) return Color.parseColor("#8AB4F8");
+        if ("RES".equals(level)) return Color.parseColor("#81C995");
+        return Color.parseColor("#E8EAED");
+    }
+
+    private String formatHeaderMap(Map<String, String> map) {
+        if (map == null || map.isEmpty()) return "(tidak ada)\n";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> h : map.entrySet()) {
+            sb.append(h.getKey()).append(": ").append(h.getValue()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private String buildCurlCommand(NetworkEntry e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("curl -X ").append(e.method).append(' ').append(shellQuote(e.url));
+        boolean hasUa = false;
+        boolean hasCookie = false;
+        if (e.reqHeaders != null) {
+            for (Map.Entry<String, String> h : e.reqHeaders.entrySet()) {
+                String k = h.getKey();
+                String v = h.getValue();
+                if (k == null || v == null) continue;
+                String lk = k.toLowerCase(Locale.US);
+                if (lk.equals("user-agent")) hasUa = true;
+                if (lk.equals("cookie")) hasCookie = true;
+                if (lk.equals("content-length") || lk.equals("host")) continue;
+                sb.append(" \\\n  -H ").append(shellQuote(k + ": " + v));
+            }
+        }
+        if (!hasUa) {
+            String ua = currentTab != null
+                    ? currentTab.webView.getSettings().getUserAgentString()
+                    : computeEffectiveUserAgent();
+            if (ua != null && !ua.isEmpty()) {
+                sb.append(" \\\n  -H ").append(shellQuote("User-Agent: " + ua));
+            }
+        }
+        if (!hasCookie) {
+            String ck = safeGetCookie(CookieManager.getInstance(), e.url);
+            if (ck != null && !ck.isEmpty()) {
+                sb.append(" \\\n  -H ").append(shellQuote("Cookie: " + ck));
+            }
+        }
+        if (e.reqBody != null && !e.reqBody.isEmpty() && !e.reqBody.startsWith("[")) {
+            sb.append(" \\\n  --data-raw ").append(shellQuote(e.reqBody));
+        }
+        return sb.toString();
+    }
+
+    private String shellQuote(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    private String guessResourceType(String url, boolean isMainFrame) {
+        if (isMainFrame) return "DOC";
+        String lower = url.toLowerCase(Locale.US);
+        int q = lower.indexOf('?');
+        if (q >= 0) lower = lower.substring(0, q);
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "JS";
+        if (lower.endsWith(".css")) return "CSS";
+        if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".svg")
+                || lower.endsWith(".ico") || lower.endsWith(".avif")) return "IMG";
+        if (lower.endsWith(".woff") || lower.endsWith(".woff2") || lower.endsWith(".ttf")) return "FONT";
+        if (lower.contains("/api/") || lower.endsWith(".json") || lower.contains("/cdn-cgi/")) return "API";
+        return "RES";
+    }
+
+    private String truncate(String s, int maxLen) {
+        if (s == null) return "";
+        if (s.length() <= maxLen) return s;
+        return s.substring(0, maxLen) + "\n...[dipotong]";
+    }
+
+    private String nowTimeShort() {
+        return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+    }
+
+    // ==================== BOOKMARKS & TABS ====================
 
     private void addCurrentBookmark() {
         if (currentTab == null || HOME_URL.equals(currentTab.url)) {
@@ -1143,7 +2497,6 @@ public class MainActivity extends Activity {
             candidates.add("https://" + pageUrl.substring("http://".length()));
         }
 
-        // Tambah parent path URL aktif (menangkap cookie Path=/api, /auth, dsb.)
         try {
             Uri u = Uri.parse(pageUrl);
             String path = u.getEncodedPath();
@@ -1393,7 +2746,6 @@ public class MainActivity extends Activity {
         layout.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(240)));
 
-        // 0=Lengkap, 1=Ringkas, 2=Header, 3=JSON
         final int[] mode = {0};
         final CookieBundle[] current = {initialBundle};
 
@@ -1434,22 +2786,10 @@ public class MainActivity extends Activity {
             }
         };
 
-        btnLengkap.setOnClickListener(v -> {
-            mode[0] = 0;
-            refreshUi.run();
-        });
-        btnRingkas.setOnClickListener(v -> {
-            mode[0] = 1;
-            refreshUi.run();
-        });
-        btnHeader.setOnClickListener(v -> {
-            mode[0] = 2;
-            refreshUi.run();
-        });
-        btnJson.setOnClickListener(v -> {
-            mode[0] = 3;
-            refreshUi.run();
-        });
+        btnLengkap.setOnClickListener(v -> { mode[0] = 0; refreshUi.run(); });
+        btnRingkas.setOnClickListener(v -> { mode[0] = 1; refreshUi.run(); });
+        btnHeader.setOnClickListener(v -> { mode[0] = 2; refreshUi.run(); });
+        btnJson.setOnClickListener(v -> { mode[0] = 3; refreshUi.run(); });
         cbAllDomains.setOnCheckedChangeListener((buttonView, isChecked) -> {
             current[0] = buildCookieBundle(pageUrl, jsCookieRaw, activeUa, isChecked);
             refreshUi.run();
@@ -2000,6 +3340,7 @@ public class MainActivity extends Activity {
             customViewCallback.onCustomViewHidden();
             customViewCallback = null;
         }
+        updateFloatingDevBtnVisibility();
     }
 
     @Override
@@ -2025,6 +3366,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        activeConsoleRefresh = null;
+        activeNetworkRefresh = null;
+        uiHandler.removeCallbacksAndMessages(null);
         saveSeenHosts();
         try {
             unregisterReceiver(downloadReceiver);
